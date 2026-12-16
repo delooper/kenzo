@@ -15,8 +15,11 @@ constructor is unknown to the library, everything is computed in Lisp.
 
 In the package `CAT-9`:
 
-* `*native*`: `:auto` (default), `nil` (always Lisp), `t` (signal an error
-  instead of using Lisp);
+* `*native*`: `:auto` (default), `nil` (always Lisp), `t` (always the library,
+  and an error if it cannot be used);
+* `*native-threshold*`: with `:auto`, the matrices of a chain complex are computed
+  in Lisp until this number of results (1000) has been needed, and only then by
+  the library, whose start would cost more than the whole of a small computation;
 * `*native-verbose*`: tell what is used, and why the library cannot be;
 * `(native-release)`: give back the memory of the library. `(cat-init)` does it.
 

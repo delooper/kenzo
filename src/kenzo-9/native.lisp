@@ -26,7 +26,7 @@
 ;;         the computation is long enough, see *NATIVE-THRESHOLD*
 ;; T     = use it from the beginning, and signal an error if it is not possible
 
-(DEFVAR *NATIVE-THRESHOLD* 300)
+(DEFVAR *NATIVE-THRESHOLD* 1000)
 (DECLAIM (type fixnum *native-threshold*))
 ;; The boundary matrices of a chain complex are computed in Lisp until this
 ;; number of new results has been needed: to start the native core costs more
@@ -426,9 +426,9 @@
     (unless (and (typep core 'native-core)
                  (<= (+ degr 4) (nc-dmns core)))
       (native-release chcm)
-      (setf core (make-native (+ degr 8))
-            (gethash chcm *native-cores*) core)
+      (setf core (make-native (+ degr 8)))
       (native-mrph core (dffr chcm))
+      (setf (gethash chcm *native-cores*) core)
       (when *native-verbose*
         (format t "~&;; Using the native core.~%")))
     core))
@@ -473,8 +473,8 @@
         (unless (native-available-p)
           (setf state :lisp
                 (gethash chcm *native-cores*) :lisp)))
-      (or (and (not (eq state :lisp))
-               (native-bndr chcm degr gnrt))
-          ;; no countdown here, even inside another matrix
-          (let ((*native-countdown* nil))
+      ;; no countdown here, even inside the computation of another matrix
+      (let ((*native-countdown* nil))
+        (or (and (not (eq state :lisp))
+                 (native-bndr chcm degr gnrt))
             (? chcm degr gnrt))))))
