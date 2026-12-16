@@ -95,6 +95,7 @@
       (find idnm *chcm-list* :key #'idnm)))
 
 (DEFPARAMETER +MAXIMAL-DIMENSION+ 22)
+;; only the initial size of the tables, see MRPH-RSLT-STORE
 
 (DEFVAR *MRPH-LIST*)
 (SETF *MRPH-LIST* +empty-list+)
@@ -352,6 +353,34 @@
               (push store (gnrt-table-stores table))
               store))
         tables))))
+
+(DEFUN MRPH-RSLT-STORE (mrph degr)
+  ;; the result store of a morphism for a degree; the vectors are extended for
+  ;; the degrees which are greater than foreseen
+  (declare (type morphism mrph) (type fixnum degr))
+  (the rslt-store
+    (let ((stores (rslts mrph)))
+      (declare (type simple-vector stores))
+      (unless (< degr (length stores))
+        (let* ((size (max (1+ degr) (+ 10 (length stores))))
+               (sorc (sorc mrph))
+               (tables (gnrt-tables sorc))
+               (old (length stores)))
+          (declare (type simple-vector tables) (type fixnum size old))
+          (when (< (length tables) size)
+            (let ((new (make-array size)))
+              (replace new tables)
+              (loop for i from (length tables) below size
+                    do (setf (svref new i) (make-gnrt-table)))
+              (setf tables new
+                (slot-value sorc 'gnrt-tables) new)))
+          (setf stores (replace (make-array size) stores))
+          (loop for i from old below size
+                do (let ((store (make-rslt-store (svref tables i))))
+                     (push store (gnrt-table-stores (svref tables i)))
+                     (setf (svref stores i) store)))
+          (setf (slot-value mrph 'rslts) stores)))
+      (svref stores degr))))
 
 (DEFUN GNRT-TABLE-REINDEX (table size)
   (declare (type gnrt-table table) (type fixnum size))
@@ -702,7 +731,7 @@
                      (ecase strt
                         ((:gnrt :rcrs)
                          (mrph-gnrt scmpr intr
-                            degr gnrt (svref (rslts mrph) degr)))
+                            degr gnrt (mrph-rslt-store mrph degr)))
                         (:cmbn
                          (funcall intr (term-cmbn degr 1 gnrt))))
 ;;                     (profiler-off mrph)
@@ -775,7 +804,7 @@
                          (if (cmbn-zero-p cmbn)
                              (zero-cmbn (+ (cmbn-degr cmbn) degr))
                            (mrph-cmbn scmpr tcmpr intr
-                                      cmbn (svref (rslts mrph) (cmbn-degr cmbn))))
+                                      cmbn (mrph-rslt-store mrph (cmbn-degr cmbn))))
                        ;;                     (profiler-off mrph)
                        )))))))))
 

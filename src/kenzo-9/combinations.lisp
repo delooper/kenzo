@@ -48,7 +48,7 @@
             :greater))))
 
 (DEFUN F-CMPR (n1 n2)
-   (declare (optimize (safety 0)) (type fixnum n1 n2))
+   (declare (type fixnum n1 n2))
    (the cmpr
       (if (< n1 n2)
          :less

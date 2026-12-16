@@ -22,7 +22,7 @@ In the package `CAT-9`:
   in Lisp until this number of results (1000) has been needed, and only then by
   the library, whose start would cost more than the whole of a small computation;
 * `*native-threads*`: the number of threads, `nil` (default) = half of the number
-  of logical processors, 16 at most. Only large matrices of loop spaces use them;
+  of logical processors, 16 at most. Only large computations use them;
 * `*native-verbose*`: tell what is used, and why the library cannot be;
 * `(native-release)`: give back the memory of the library. `(cat-init)` does it.
 
@@ -42,9 +42,22 @@ How it works:
   (`Core::composition`, `Core::sigma_node`): when only a projection or the
   coproduct of an element of a twisted product is needed, this is computed inside
   the region, and the element itself is never built.
-* `src/towers.rs`: classifying spaces, bar construction, fibrations. Without
-  regions and with one thread; its tables of faces and of twisting operators are
-  not limited, nor counted in `kz_statistics`.
+* The small complex of a loop space is a cobar construction (words), and its
+  differential is a derivation: only its values on the letters are needed
+  (`LetterDffr`, `WordDffr`). They come from the coproduct: if x lifts to a product
+  of letters whose coproducts are known, its coproduct is the product of those
+  (`letter_coproduct`, checked when it is used), and no large simplex is ever
+  built. Otherwise the perturbed projection, which is multiplicative, is computed
+  by recursion on the letters (`LetterProj`, `WordProj`).
+* `src/towers.rs`: classifying spaces, bar construction, fibrations.
+  The perturbation of a fibration is the cap product with a twisting cochain
+  (`Core::brown`). The value of this cochain on a simplex depends only on its map to
+  K(pi,n): these maps are numbered (`class_number`), and each value is computed once,
+  over the classifying space, in a workspace (`Cochain`). The reductions of the
+  fibres are computed in the workspaces too. With the environment variable
+  `KENZO_NATIVE_CHECK` all the perturbations are also computed directly and compared
+  (slow). The tables of faces and of twisting operators are not limited, nor counted
+  in `kz_statistics`.
 
 Adding a constructor: a new `Op` in `src/core.rs`, its code in `src/lib.rs`, and
 a line in `NATIVE-MRPH-CODE`.

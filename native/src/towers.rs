@@ -23,14 +23,18 @@ type Absm = (u32, Gen);
 #[derive(Default)]
 pub struct Mix(u64);
 impl std::hash::Hasher for Mix {
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("only integers are hashed")
+    fn write(&mut self, l: &[u8]) {
+        for x in l.chunks(8) {
+            let mut b = [0; 8];
+            b[..x.len()].copy_from_slice(x);
+            self.write_u64(u64::from_le_bytes(b));
+        }
     }
     fn write_u32(&mut self, x: u32) {
         self.write_u64(x as u64)
     }
     fn write_u64(&mut self, x: u64) {
-        let y = x as u128 * 0x9E37_79B9_7F4A_7C15;
+        let y = (x ^ self.0.rotate_left(23)) as u128 * 0x9E37_79B9_7F4A_7C15;
         self.0 = (y >> 64) as u64 ^ y as u64
     }
     fn finish(&self) -> u64 {
@@ -55,6 +59,8 @@ pub enum Twist {
     Hopf(i32),
     /// Z-WHITEHEAD or Z2-WHITEHEAD (if the flag is set): degree, class
     Whitehead(bool, u32, Mr),
+    /// The base is the classifying space of the fibre
+    Universal,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +80,13 @@ pub enum TOp {
     BarAprd,
     CircleAprd,
     GroupProduct(Sp),
+    /// m, total space, t: for the perturbation m(b * f) of a twisted Eilenberg-Zilber
+    /// reduction, see `brown`; t is the twisting cochain, a Cochain
+    Linear(Mr, Sp, Mr),
+    /// fibre, Z2?, n, t: the twisting cochain, on a simplex given by the values of
+    /// the cocycle (of degree n) as by `Core::class_simplex`; t is the same one on the
+    /// products of a simplex of the classifying space by 1
+    Cochain(Sp, bool, u32, Mr),
     Kz1F,
     Kz1G,
     Kz1H,
@@ -129,6 +142,7 @@ impl TOp {
             TOp::Class(n, _) => -(*n as i32),
             TOp::FibrationDtauD(_) | TOp::BarVrtcDffr(_) | TOp::BarHrznDffr(_) => -1,
             TOp::CsH(..) | TOp::BarHmtp(..) | TOp::Kz1H => 1,
+            TOp::Linear(..) | TOp::Cochain(..) => -1,
             TOp::Blocks(_, d) => *d,
             _ => 0,
         }
@@ -322,6 +336,16 @@ impl Core {
         }
     }
 
+    /// the chain of the groups K(pi,j) up to this one
+    fn groups(&self, fibre: Sp) -> Vec<Sp> {
+        let mut groups = vec![fibre];
+        while let TSpace::Classifying(h) = *self.tspace(groups[groups.len() - 1]) {
+            groups.push(h);
+        }
+        groups.reverse();
+        groups
+    }
+
     /// TW-A-SINTR3: the twisting operator of a fibration total space
     fn twisting(&mut self, sp: Sp, dmns: u32, (d, g): Absm) -> Absm {
         let &TSpace::Fibration(base, fibre, twist) = self.tspace(sp) else {
@@ -336,17 +360,14 @@ impl Core {
         }
         let n = dmns - d.count_ones();
         let t = match twist {
+            // the first element; see `face` for this convention
+            Twist::Universal => pairs(self.gens.get(GBAR, g)).next().expect("bad gbar"),
             Twist::Hopf(0) => (1, self.identity(fibre)),
             Twist::Hopf(k) => (0, self.gens.intern(ZBAR, &[k as u32])),
             Twist::Whitehead(_, k, _) if n < k => (mask(n - 1), self.identity(fibre)),
             Twist::Whitehead(z2, k, class) => {
                 let c = self.cocycle(sp, base, k, n, g, class);
-                // the chain of the groups K(pi,j), j < k
-                let mut groups = vec![fibre];
-                while let TSpace::Classifying(h) = *self.tspace(groups[groups.len() - 1]) {
-                    groups.push(h);
-                }
-                groups.reverse();
+                let groups = self.groups(fibre);
                 self.cocycle_head(&groups, z2, k, n, c)
             }
         };
@@ -692,6 +713,54 @@ impl Core {
                 let (l1, l2) = (self.abar(w[1]), self.abar(w[3]));
                 self.shuffles(w[0], l1, l2, &mut vec![0], c, out);
             }
+            TOp::Linear(f, total, uni) => {
+                let &TSpace::Fibration(_, fibre, _) = self.tspace(total) else { panic!() };
+                let w = self.gens.get(TNPR, g);
+                let (p, b, q, y) = (w[0], w[1], w[2], w[3]);
+                let mut v = self.take();
+                self.brown(f, total, uni, p, b, c, &mut v);
+                if self.check {
+                    let one = self.identity(fibre);
+                    let x = self.gens.intern(TNPR, &[p, b, 0, one]);
+                    let u = self.image(f, p, x, c);
+                    let mut w = v.clone();
+                    normalize(&mut w);
+                    assert!(u == w, "wrong twisting cochain, degree {p}");
+                }
+                if q == 0 {
+                    out.extend_from_slice(&v);
+                    return self.give(v);
+                }
+                for t in &v {
+                    let w = self.gens.get(TNPR, t.g);
+                    let (r, b, s, z) = (w[0], w[1], w[2], w[3]);
+                    if s == 0 {
+                        let g = self.gens.intern(TNPR, &[r, b, q, y]);
+                        out.push(Term { g, c: t.c });
+                        continue;
+                    }
+                    let mut u = self.take();
+                    self.group_product(fibre, (s, z), (q, y), t.c, &mut u);
+                    normalize(&mut u);
+                    for t in &u {
+                        let g = self.gens.intern(TNPR, &[r, b, s + q, t.g]);
+                        out.push(Term { g, c: t.c });
+                    }
+                    self.give(u);
+                }
+                self.give(v);
+            }
+            TOp::Cochain(fibre, z2, k, f) => {
+                let w = self.gens.get(ZBAR, g);
+                let (sgn, c) = (c, first_cocycle(w, k, deg, z2));
+                let groups = self.groups(fibre);
+                let (d, y) = self.cocycle_gbar(&groups, z2, k, deg, c);
+                if d == 0 {
+                    let one = self.identity(fibre);
+                    let x = self.gens.intern(TNPR, &[deg, y, 0, one]);
+                    self.gen(f, deg, x, sgn, out);
+                }
+            }
             TOp::CircleAprd => {
                 let w = self.gens.get(TNPR, g);
                 if w[0] + w[2] < 2 {
@@ -753,6 +822,203 @@ impl Core {
         }
     }
 
+    /// The perturbation m of a twisted Eilenberg-Zilber reduction, on b * 1.
+    ///
+    /// In general m(b * f) = m(b * 1) f: the group acts on the right of the total
+    /// space, all the Eilenberg-Zilber operators are compatible with this action.
+    /// And m(b * 1) is the sum of the +- b' * t(b''), for the front faces b' and the back
+    /// faces b'' of b, where t is the twisting cochain (Brown, Shih): t(x) is the
+    /// part of m(x * 1) above the vertex.  By naturality t(x) depends only on the
+    /// map to the classifying space, i.e. on the values of the cocycle.
+    fn brown(&mut self, m: Mr, total: Sp, uni: Mr, n: u32, b: Gen, c: i32, out: &mut Vec<Term>) {
+        let &TSpace::Fibration(base, fibre, twist) = self.tspace(total) else { panic!() };
+        let one = self.identity(fibre);
+        let Twist::Whitehead(_, k, _) = twist else {
+            let x = self.gens.intern(TNPR, &[n, b, 0, one]);
+            return self.gen(m, n, x, c, out);
+        };
+        if n < k {
+            return; // the twisting operator is trivial
+        }
+        // the front faces, when they are needed: they use the twisting operators of
+        // the stages below
+        let mut front = (n, (0, b));
+        let mut terms = Vec::new();
+        let mut back = (0, b);
+        for j in 0..=n - k {
+            if j > 0 {
+                back = self.aface(base, 0, n - j + 1, back);
+            }
+            if back.0 == 0 {
+                let t = self.cochain(uni, total, n - j, back.1);
+                if !t.is_empty() {
+                    terms.push((j, t));
+                }
+            }
+        }
+        for (j, t) in terms.into_iter().rev() {
+            while front.0 > j {
+                front = (front.0 - 1, self.aface(base, front.0, front.0, front.1));
+            }
+            if front.1.0 == 0 {
+                let c = mul_c(c, sign(j)); // t has degree -1
+                for t in t.iter() {
+                    let g = self.gens.intern(TNPR, &[j, front.1.1, n - j - 1, t.g]);
+                    out.push(Term { g, c: mul_c(c, t.c) });
+                }
+            }
+        }
+    }
+
+    /// The number of the class of a simplex x of degree n >= k: 0 for the trivial
+    /// class, and the same number for two simplices if and only if the cohomology
+    /// class of the fibration has the same values on their faces.  The last vertex is
+    /// kept in the faces used here, so that there is no twisting operator.
+    fn class_number(&mut self, total: Sp, n: u32, x: Gen) -> u32 {
+        let key = (total as u64) << 32 | x as u64;
+        if let Some(&r) = self.numbers.get(&key) {
+            return r;
+        }
+        let &TSpace::Fibration(base, fibre, Twist::Whitehead(z2, k, class)) = self.tspace(total) else {
+            panic!("a Whitehead fibration is expected")
+        };
+        let mut w = [0u32; 64];
+        (w[0], w[1]) = (fibre as u32, n);
+        let (mut zero, mut len) = (true, 2);
+        if n == k {
+            let c = self.class_value(total, class, n, x);
+            let c = if z2 { c & 1 } else { c };
+            w[2] = i32::try_from(c).expect("coefficient overflow") as u32;
+            (zero, len) = (c == 0, 3);
+        } else {
+            // k other vertices: one of the k + 1 first ones is not there
+            for i in 0..=k {
+                let (d, y) = self.aface(base, i, n, (0, x));
+                let m = n - 1 - d.count_ones();
+                let c = if m < k { 0 } else { self.class_number(total, m, y) };
+                (w[len], w[len + 1]) = if c == 0 { (0, 0) } else { (d, c) };
+                zero &= c == 0;
+                len += 2;
+            }
+        }
+        let r = if zero {
+            0
+        } else {
+            match self.class_numbers.get(&w[..len]) {
+                Some(&r) => r,
+                None => {
+                    let key: Arc<[u32]> = w[..len].into();
+                    self.class_faces.push(key.clone());
+                    let r = self.class_faces.len() as u32;
+                    self.class_numbers.insert(key, r);
+                    r
+                }
+            }
+        };
+        self.numbers.insert(key, r);
+        r
+    }
+
+    /// The twisting cochain of `brown` on a simplex x of degree n.
+    fn cochain(&mut self, uni: Mr, total: Sp, n: u32, x: Gen) -> Arc<Vec<Term>> {
+        let class = self.class_number(total, n, x);
+        if class == 0 {
+            return Arc::new(Vec::new());
+        }
+        if let Some(r) = self.cochains.get(&class) {
+            return r.clone();
+        }
+        let &TSpace::Fibration(_, _, Twist::Whitehead(_, k, _)) = self.tspace(total) else { panic!() };
+        let y = self.class_simplex(n, class, k);
+        let mut v = self.take();
+        self.region(uni, n, y, &mut v);
+        let r = Arc::new(v.clone());
+        self.give(v);
+        self.cochains.insert(class, r.clone());
+        r
+    }
+
+    /// The values of the cocycle for a class of degree n, as a generator: those for
+    /// the faces with the last vertex, in decreasing order of the sets of the other
+    /// vertices.
+    fn class_simplex(&mut self, n: u32, class: u32, k: u32) -> Gen {
+        let w = class_values(&self.class_faces, n, class, k);
+        self.gens.intern(ZBAR, &w)
+    }
+
+    /// Computes in advance, with several threads, the values of the twisting cochain
+    /// needed for the combination `v`.
+    pub(crate) fn prepare_cochains(&mut self, total: Sp, uni: Mr, v: &[Term]) {
+        let &TSpace::Fibration(base, _, Twist::Whitehead(_, k, _)) = self.tspace(total) else { return };
+        let mut seen: Table<u32, ()> = Default::default();
+        let mut todo: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+        let mut found: Table<u32, ()> = Default::default();
+        for t in v {
+            let w = self.gens.get(TNPR, t.g);
+            let (n, b) = (w[0], w[1]);
+            if n < k || seen.insert(b, ()).is_some() {
+                continue;
+            }
+            let mut back = (0, b);
+            for j in 0..=n - k {
+                if j > 0 {
+                    back = self.aface(base, 0, n - j + 1, back);
+                }
+                if back.0 != 0 {
+                    continue;
+                }
+                let class = self.class_number(total, n - j, back.1);
+                if class != 0 && !self.cochains.contains_key(&class) && found.insert(class, ()).is_none() {
+                    todo.entry(n - j).or_default().push(class);
+                }
+            }
+        }
+        for (n, l) in todo {
+            if l.len() << n < 1 << 17 {
+                continue; // too small for the threads
+            }
+            let v: Vec<Term> = {
+                let (faces, size) = (&self.class_faces, l.len().div_ceil(self.threads));
+                let values: Vec<_> = std::thread::scope(|s| {
+                    let handles: Vec<_> = l.chunks(size).map(|l| {
+                        s.spawn(move || l.iter().map(|&c| class_values(faces, n, c, k)).collect::<Vec<_>>())
+                    }).collect();
+                    handles.into_iter().flat_map(|h| h.join().expect("a thread has failed")).collect()
+                });
+                values.iter().map(|w| Term { g: self.gens.intern(ZBAR, w), c: 1 }).collect()
+            };
+            self.parallel(uni, n, &v, |k, j, w, r| {
+                let mut x: Vec<Term> = r.iter().map(|t| Term { g: k.gens.copy(w, t.g), c: t.c }).collect();
+                normalize(&mut x);
+                k.cochains.insert(l[j], Arc::new(x));
+            });
+        }
+    }
+
+    /// The product of two simplices (degree, simplex) as chains of a simplicial
+    /// group: the sum of the products of their degeneracies, for all the shuffles
+    fn group_product(&mut self, sp: Sp, (p, x): (u32, Gen), (q, y): (u32, Gen), c: i32,
+                     out: &mut Vec<Term>) {
+        let full = mask(p + q);
+        let mut d1 = mask(q); // all the operators with q bits
+        loop {
+            let d2 = full ^ d1;
+            let (d, g) = self.product2(sp, p + q, (d1, x), (d2, y));
+            if d == 0 {
+                out.push(Term { g, c: mul_c(c, shuffle_sign(d2)) });
+            }
+            if d1 == 0 {
+                break;
+            }
+            let low = d1 & d1.wrapping_neg();
+            let r = d1 + low;
+            d1 = (((r ^ d1) >> 2) / low) | r;
+            if d1 > full {
+                break;
+            }
+        }
+    }
+
     fn bar_product(&mut self, vs: &[(u32, Vec<Term>)], w: &mut Vec<u32>, tail: &[u32], c: i32, out: &mut Vec<Term>) {
         let Some(((d, v), rest)) = vs.split_first() else {
             let n = w.len();
@@ -789,13 +1055,76 @@ impl Core {
     }
 }
 
+/// See `Core::class_simplex`.
+fn class_values(faces: &[Arc<[u32]>], n: u32, class: u32, k: u32) -> Vec<u32> {
+    assert!(n < 24, "dimension too large");
+    (0..=mask(n)).rev().filter(|s| s.count_ones() == k).map(|mut s| {
+        let (mut n, mut c) = (n, class);
+        loop {
+            if c == 0 {
+                return 0;
+            }
+            let key = &faces[c as usize - 1];
+            if n == k {
+                return key[2];
+            }
+            // the face without the first missing vertex
+            let i = s.trailing_ones();
+            let d = key[2 + 2 * i as usize];
+            c = key[3 + 2 * i as usize];
+            n -= 1;
+            s = s & mask(i) | s >> 1 & !mask(i) | 1 << n;
+            if d != 0 {
+                let (mut t, mut rest) = (0, s);
+                while rest != 0 {
+                    let v = rest.trailing_zeros();
+                    let v = 1 << (v - (d & mask(v)).count_ones());
+                    if t & v != 0 {
+                        return 0; // two vertices with the same image
+                    }
+                    t |= v;
+                    rest &= rest - 1;
+                }
+                s = t;
+                n -= d.count_ones();
+            }
+            s &= !(1 << n);
+        }
+    }).collect()
+}
+
+/// The values of a cocycle as `Core::cocycle` gives them, from the ones given by
+/// `Core::class_simplex`.
+fn first_cocycle(values: &[u32], small: u32, high: u32, z2: bool) -> Vec<(u32, i64)> {
+    let full = mask(high);
+    let mut last = vec![0i64; full as usize + 1]; // by the other vertices
+    for (k, &x) in (0..=full).rev().filter(|k| k.count_ones() == small).zip(values) {
+        last[k as usize] = x as i32 as i64;
+    }
+    (0..=full).filter(|k| k.count_ones() == small).map(|k| {
+        // its vertices: high - length(k), then the high - p for the bits p
+        let vs = ((k | 1 << length(k)) << (31 - high)).reverse_bits();
+        if k & 1 == 1 {
+            return (k, last[(vs & full) as usize]);
+        }
+        let (mut x, mut s, mut rest) = (0i64, sign(small) as i64, vs);
+        while rest != 0 {
+            x += s * last[(vs & !(rest & rest.wrapping_neg())) as usize];
+            rest &= rest - 1;
+            s = -s;
+        }
+        (k, if z2 { x & 1 } else { x })
+    }).collect()
+}
+
 /// The common beginning of the functions *-COCYCLE-GBAR*: the cocycles on the
 /// simplices of odd (second) and even numbers, the first one corrected.
 fn split(c: Vec<(u32, i64)>, z2: bool) -> (Vec<(u32, i64)>, Vec<(u32, i64)>) {
     let half = |b: u32| c.iter().filter(move |x| x.0 & 1 == b).map(|x| (x.0 >> 1, x.1)).collect::<Vec<_>>();
     let (c1, mut c2) = (half(0), half(1));
     for x in c2.iter_mut().filter(|x| x.0 & 1 == 0) {
-        let y = c1.iter().find(|y| y.0 == x.0 + 1).expect("bad cocycle").1;
+        // in increasing order of the numbers
+        let y = c1[c1.binary_search_by_key(&(x.0 + 1), |y| y.0).expect("bad cocycle")].1;
         x.1 = x.1.checked_sub(y).expect("coefficient overflow");
         if z2 {
             x.1 &= 1;

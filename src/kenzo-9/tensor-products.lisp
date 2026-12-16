@@ -406,7 +406,7 @@
 
 (DEFMETHOD SEARCH-EFHM (chcm (orgn (eql 'tnsr-prdc)))
   (declare (type chain-complex chcm))
-  (the equivalence
+  (the effective-homology
     (tnsr-prdc (efhm (second (orgn chcm)))
                (efhm (third (orgn chcm))))))
 

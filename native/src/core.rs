@@ -4,7 +4,8 @@
 
 use crate::dgop::*;
 use crate::store::*;
-use std::collections::BTreeMap;
+use crate::towers::{CIRCLE, TOp, TSpace, Twist};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -70,6 +71,20 @@ pub enum Op {
     SigmaLeft(Mr, Mr, Mr),
     /// f, q: CobarHrznDffr o CobarMrph(f) where q is the reduced coproduct of f
     CobarHrznMrph(Mr, Mr),
+    // The next ones use that the perturbed projection of the cobar of a
+    // reduction is multiplicative, and that the differential of the small cobar is
+    // a derivation.  For the usual signs, a word must be multiplied by (-1)^s, where
+    // s is the sum of the products: degree of a letter, number of the next ones.
+    /// f, h: on a letter c, [f c] and the reduced coproduct of h c (two letters)
+    LetterBoth(Mr, Mr),
+    /// the perturbed projection on a letter; the argument is LetterBoth
+    LetterProj(Mr),
+    /// the same on a word; the argument is LetterProj
+    WordProj(Mr),
+    /// LetterProj, the reduced coproduct q of g, f, g: the perturbation on a letter
+    LetterDffr(Mr, Mr, Mr, Mr),
+    /// the same on a word; the argument is LetterDffr
+    WordDffr(Mr),
     Tower(crate::towers::TOp),
 }
 
@@ -91,8 +106,8 @@ pub struct Node {
 pub struct Graph {
     pub(crate) spaces: Vec<Space>,
     nodes: Vec<Node>,
-    /// Whether something of towers.rs is used: its generators are not known in
-    /// the workspaces, so that there are no regions and one thread only.
+    /// Whether something of towers.rs is used: the regions are then those of
+    /// `about_fibre` and of the twisting cochains only.
     towers: bool,
 }
 
@@ -102,6 +117,12 @@ pub struct Core {
     /// the known values of the twisting operators and of the cohomology classes
     pub(crate) twists: crate::towers::Table<u64, Absm>,
     pub(crate) classes: crate::towers::Table<u64, i64>,
+    /// `class_number`: for (total space, simplex); the classes already met
+    pub(crate) numbers: crate::towers::Table<u64, u32>,
+    pub(crate) class_numbers: crate::towers::Table<Arc<[u32]>, u32>,
+    pub(crate) class_faces: Vec<Arc<[u32]>>,
+    /// the known values of the twisting cochains, by the number of the class
+    pub(crate) cochains: crate::towers::Table<u32, Arc<Vec<Term>>>,
     pub gens: Gens,
     pub(crate) gr: Arc<Graph>,
     /// The workspaces for the regions; none inside a workspace.
@@ -109,12 +130,19 @@ pub struct Core {
     /// The results of a workspace used by a thread
     export: Gens,
     is_work: bool,
+    /// Whether the twisting cochains are compared with the direct computation
+    /// (environment variable KENZO_NATIVE_CHECK)
+    pub(crate) check: bool,
     /// The number of threads, and whether the regions needed by the current
     /// computation are already done.
     pub threads: usize,
     ready: bool,
     /// (LsLeftF o m, m)
     projections: Vec<(Mr, Mr)>,
+    /// (f, h, LetterProj for these ones)
+    letters: Vec<(Mr, Mr, Mr)>,
+    /// see `letter_coproduct`
+    coproducts: HashMap<(Mr, Gen), Option<Arc<Tensor>>>,
     caches: Vec<Cache>,
     results: Results,
     vecs: Vec<Vec<Term>>,
@@ -130,6 +158,8 @@ fn sign(n: u32) -> i32 {
 
 /// Number of generators of a workspace which is still in the processor caches.
 const SMALL: usize = 5000;
+/// The same for the towers: here the computations have much more in common.
+const LARGE: usize = 1 << 18;
 
 const EXPN_SHIFT: u32 = 22;
 const DGOP_MASK: u32 = (1 << EXPN_SHIFT) - 1;
@@ -178,6 +208,9 @@ fn times(w: &mut Vec<u32>, a: Apowr) {
     w.extend([pack(a.d, a.e), a.g]);
 }
 
+/// A combination of tensor products of two generators
+type Tensor = Vec<((Gen, Gen), i32)>;
+
 impl Core {
     pub fn new() -> Self {
         let mut gens = Gens::new();
@@ -185,9 +218,10 @@ impl Core {
         let null_allp = gens.intern(ALLP, &[]);
         Core {
             faces: Default::default(), twists: Default::default(), classes: Default::default(),
+            numbers: Default::default(), class_numbers: Default::default(), class_faces: Vec::new(), cochains: Default::default(),
             gens, null_loop, null_allp,
-            gr: Arc::new(Graph::default()), works: Vec::new(), export: Gens::new(), is_work: false,
-            threads: 1, ready: false, projections: Vec::new(),
+            gr: Arc::new(Graph::default()), works: Vec::new(), export: Gens::new(), is_work: false, check: std::env::var_os("KENZO_NATIVE_CHECK").is_some(),
+            threads: 1, ready: false, projections: Vec::new(), letters: Vec::new(), coproducts: HashMap::new(),
             caches: Vec::new(),
             results: Results::new(), vecs: Vec::new(), words: Vec::new(),
         }
@@ -200,6 +234,9 @@ impl Core {
 
     fn with_towers(&mut self) {
         assert!(!self.gr.nodes.iter().any(|n| n.deep), "towers and loop spaces together");
+        for d in 0..2 {
+            self.gens.base([CIRCLE, d, 0]); // also for the workspaces
+        }
         self.graph().towers = true;
     }
 
@@ -207,9 +244,17 @@ impl Core {
         if let Space::Tower(_) = s {
             self.with_towers();
         }
+        let projective = matches!(s, Space::Tower(TSpace::Rp));
         let g = self.graph();
         g.spaces.push(s);
-        g.spaces.len() - 1
+        let n = g.spaces.len() - 1;
+        if projective {
+            // the workspaces cannot have new simplices of this kind
+            for d in 0..32 {
+                self.gens.base([n as u32, d, 0]);
+            }
+        }
+        n
     }
 
     pub fn add_node(&mut self, op: Op, store: bool) -> Mr {
@@ -248,7 +293,81 @@ impl Core {
                 }
             }
         }
+        // the perturbation of a fibration: Aw o DtauD o (sum of the (- h DtauD)^i) o Eml
+        if let (Op::Aw(..), Op::Cmps(d, x)) = (op(f), op(h)) {
+            if let (Op::Tower(TOp::FibrationDtauD(total)), Op::Cmps(sigma, eml)) = (op(d), op(x)) {
+                if let (Op::Sigma(h2, d2), Op::Eml) = (op(sigma), op(eml)) {
+                    if d2 == d && matches!(op(h2), Op::EzHmtp(_)) {
+                        let m = self.push_node(Op::Cmps(f, h), true);
+                        let t = self.universal_cochain(total).unwrap_or(m); // unused for the other ones
+                        return self.push_node(Op::Tower(TOp::Linear(m, total, t)), false);
+                    }
+                }
+            }
+        }
+        if let Op::CobarMrph(f) = op(f) {
+            let parts = |h2: Mr, p: Mr| match (op(h2), op(p)) {
+                (Op::CobarHmtp(h, _), Op::CobarHrznDffr(cprd)) => match op(cprd) {
+                    Op::Diagonal(sp) => Some((h, sp)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match op(h) {
+                Op::SigmaLeft(h2, p, start) => {
+                    if let (Some((h, sp)), Op::CobarHrznMrph(g, q)) = (parts(h2, p), op(start)) {
+                        let l = self.letter_projection(f, h, sp);
+                        let d = self.push_node(Op::LetterDffr(l, q, f, g), true);
+                        return self.push_node(Op::WordDffr(d), store);
+                    }
+                }
+                // f o (1 - p o (sum of the (- h p)^i) o h)
+                Op::Sum(l) if l.len() == 2 && l[0].0 == 1 && l[1].0 == -1
+                    && matches!(op(l[0].1), Op::Idnt) =>
+                {
+                    if let Op::Cmps(p, x) = op(l[1].1) {
+                        if let Op::Cmps(sigma, h2) = op(x) {
+                            if let (Op::Sigma(h3, p3), Some((h, sp))) = (op(sigma), parts(h2, p)) {
+                                if (h3, p3) == (h2, p) {
+                                    let l = self.letter_projection(f, h, sp);
+                                    return self.push_node(Op::WordProj(l), store);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         self.push_node(Op::Cmps(f, h), store)
+    }
+
+    fn letter_projection(&mut self, f: Mr, h: Mr, sp: Sp) -> Mr {
+        if let Some(x) = self.letters.iter().find(|x| (x.0, x.1) == (f, h)) {
+            return x.2;
+        }
+        let split = self.push_node(Op::Split(sp), false);
+        let q = self.split(split, h);
+        let both = self.push_node(Op::LetterBoth(f, q), true);
+        let l = self.push_node(Op::LetterProj(both), true);
+        self.letters.push((f, h, l));
+        l
+    }
+
+    /// Whether there is no cobar inside `m`: its evaluation does not use results
+    /// which are worth keeping, and is done in one workspace.
+    fn simple(&self, m: Mr) -> bool {
+        match self.gr.nodes[m].op {
+            Op::Sum(ref l) => l.iter().all(|&(_, f)| self.simple(f)),
+            Op::Cmps(f, h) | Op::Sigma(f, h) | Op::Tnsr(f, h, _) | Op::TnsrDffr(f, h) => {
+                self.simple(f) && self.simple(h)
+            }
+            Op::LsProj(f) | Op::LsHProj(f, _) | Op::Geometric(f) => self.simple(f),
+            Op::CobarVrtcDffr(_) | Op::CobarHrznDffr(_) | Op::CobarMrph(_) | Op::CobarHmtp(..)
+            | Op::CobarHrznMrph(..) | Op::SigmaLeft(..) | Op::LetterBoth(..) | Op::LetterProj(_)
+            | Op::WordProj(_) | Op::LetterDffr(..) | Op::WordDffr(_) | Op::Tower(_) => false,
+            _ => true,
+        }
     }
 
     /// Split o m
@@ -256,6 +375,10 @@ impl Core {
         let found = self.projections.iter().find(|x| x.0 == m).map(|x| x.1);
         match (found, &self.gr.nodes[m].op) {
             (Some(x), _) => self.project(x, Some(split), true),
+            (None, Op::Sum(l)) => {
+                let l = l.clone().into_iter().map(|(s, f)| (s, self.split(split, f))).collect();
+                self.push_node(Op::Sum(l), false)
+            }
             (None, &Op::Cmps(f, h)) => {
                 let f = self.split(split, f);
                 self.push_node(Op::Cmps(f, h), true)
@@ -324,8 +447,96 @@ impl Core {
         self.push_node(Op::Sigma(h, p), store)
     }
 
+    /// Whether this morphism uses the reduction of a classifying space; None if
+    /// something else than a simplicial group is used.
+    fn about_fibre(&self, m: Mr) -> Option<bool> {
+        let all = |l: &[Mr]| l.iter().try_fold(false, |x, &f| Some(x | self.about_fibre(f)?));
+        match self.gr.nodes[m].op {
+            Op::Zero | Op::Idnt | Op::Eml => Some(false),
+            Op::Bndr(sp) => match self.gr.spaces[sp] {
+                Space::Tower(TSpace::Fibration(..)) => None,
+                Space::Tower(_) => Some(false),
+                _ => None,
+            },
+            Op::Sum(ref l) => l.iter().try_fold(false, |x, &(_, f)| Some(x | self.about_fibre(f)?)),
+            Op::Cmps(f, h) | Op::Sigma(f, h) | Op::Tnsr(f, h, _) => all(&[f, h]),
+            Op::Tower(ref t) => match *t {
+                TOp::CsF(_, d, h) | TOp::CsG(_, d, h) => all(&[d, h]).map(|_| true),
+                TOp::CsH(_, d) => all(&[d]).map(|_| true),
+                TOp::BarVrtcDffr(f) | TOp::BarHrznDffr(f) | TOp::BarMrph(f) => all(&[f]),
+                TOp::BarHmtp(f, h) => all(&[f, h]),
+                TOp::BarAprd | TOp::CircleAprd | TOp::GroupProduct(_) | TOp::Kz1F | TOp::Kz1G
+                | TOp::Kz1H => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// As `prepare`, for the fibrations.
+    fn prepare_towers(&mut self, m: Mr, deg: u32, v: &[Term]) {
+        match self.gr.nodes[m].op {
+            Op::Sum(ref l) => {
+                for (_, f) in l.clone() {
+                    self.prepare_towers(f, deg, v);
+                }
+            }
+            Op::Tower(TOp::Linear(_, total, t)) => self.prepare_cochains(total, t, v),
+            Op::Tnsr(a, b, _) if self.gr.nodes[b].region => {
+                let mut todo: BTreeMap<u32, Vec<Gen>> = BTreeMap::new();
+                for t in v {
+                    if self.gr.nodes[m].store && self.caches[m].get(t.g, &self.results).is_some() {
+                        continue;
+                    }
+                    let w = self.gens.get(TNPR, t.g);
+                    let x = self.image(a, w[0], w[1], 1);
+                    if !x.is_empty() && self.caches[b].get(w[3], &self.results).is_none() {
+                        todo.entry(w[2]).or_default().push(w[3]);
+                    }
+                    self.give(x);
+                }
+                for (d, mut gs) in todo {
+                    gs.sort_unstable();
+                    gs.dedup();
+                    if gs.len() << d < 1 << 17 {
+                        continue; // too small for the threads
+                    }
+                    let v: Vec<Term> = gs.iter().map(|&g| Term { g, c: 1 }).collect();
+                    self.parallel(b, d, &v, |k, j, w, r| {
+                        let mut x: Vec<Term> =
+                            r.iter().map(|t| Term { g: k.gens.copy(w, t.g), c: t.c }).collect();
+                        normalize(&mut x);
+                        k.caches[b].put(v[j].g, &x, &mut k.results);
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The twisting cochain of the universal fibration, for the fibre of this one.
+    fn universal_cochain(&mut self, total: Sp) -> Option<Mr> {
+        let &Space::Tower(TSpace::Fibration(_, fibre, Twist::Whitehead(z2, k, _))) = &self.gr.spaces[total] else {
+            return None;
+        };
+        let base = self.add_space(Space::Tower(TSpace::Classifying(fibre)));
+        let product = self.add_space(Space::Crts(base, fibre));
+        let total = self.add_space(Space::Tower(TSpace::Fibration(base, fibre, Twist::Universal)));
+        let b = self.push_node(Op::Bndr(product), true);
+        let h = self.push_node(Op::EzHmtp(b), true);
+        let d = self.push_node(Op::Tower(TOp::FibrationDtauD(total)), true);
+        let s = self.push_node(Op::Sigma(h, d), false);
+        let e = self.push_node(Op::Eml, false);
+        let x = self.push_node(Op::Cmps(s, e), false);
+        let x = self.push_node(Op::Cmps(d, x), false);
+        let p = self.push_node(Op::AwProj, false);
+        let x = self.push_node(Op::Cmps(p, x), false);
+        Some(self.push_node(Op::Tower(TOp::Cochain(fibre, z2, k, x)), false))
+    }
+
     fn push_node(&mut self, op: Op, store: bool) -> Mr {
         let n = self.gr.nodes.len();
+        let simple = matches!(op, Op::LetterBoth(f, h) if self.simple(f) && self.simple(h));
         let g = self.graph();
         let product = |sp: Sp| Some(matches!(g.spaces[sp], Space::Crts(..) | Space::Twisted(..)));
         let (source, target) = match op {
@@ -351,22 +562,37 @@ impl Core {
         let region = !g.towers && match op {
             Op::Cmps(f, h) if source == Some(false) && target == Some(false) =>
                 g.nodes[h].target == Some(true) || g.nodes[f].source == Some(true),
+            Op::LetterBoth(..) => simple,
             _ => false,
         };
         let deep = region || match op {
             Op::Sum(ref l) => l.iter().any(|&(_, f)| g.nodes[f].deep),
             Op::Cmps(f, h) | Op::Sigma(f, h) | Op::Tnsr(f, h, _) | Op::TnsrDffr(f, h)
-            | Op::CobarHmtp(f, h) => g.nodes[f].deep || g.nodes[h].deep,
+            | Op::CobarHmtp(f, h) | Op::LetterBoth(f, h) | Op::LetterDffr(f, h, ..) =>
+                g.nodes[f].deep || g.nodes[h].deep,
             Op::CobarHrznMrph(f, h) | Op::SigmaLeft(f, _, h) => g.nodes[f].deep || g.nodes[h].deep,
             Op::CobarMrph(f) | Op::CobarVrtcDffr(f) | Op::LsProj(f) | Op::LsHProj(f, _)
-            | Op::Geometric(f) => g.nodes[f].deep,
+            | Op::Geometric(f) | Op::LetterProj(f) | Op::WordProj(f) | Op::WordDffr(f) =>
+                g.nodes[f].deep,
             _ => false,
         };
         // cheap, or applied to large combinations without repetitions
+        let fibre = match op {
+            Op::Tnsr(_, b, _) if g.towers => Some(b),
+            _ => None,
+        };
         let light = matches!(op, Op::DtauD(..) | Op::Sigma(..) | Op::Geometric(_) | Op::CobarHrznDffr(_));
         let store = region || store && !light;
         g.nodes.push(Node { op, store, source, target, region, deep });
         self.caches.push(Cache::new());
+        // the part of the homology of a fibration which is about the fibre only
+        if let Some(b) = fibre {
+            if self.about_fibre(b) == Some(true) {
+                let g = self.graph();
+                g.nodes[b].store = true;
+                g.nodes[b].region = true;
+            }
+        }
         n
     }
 
@@ -379,20 +605,31 @@ impl Core {
         c
     }
 
+    fn limit(&self) -> usize {
+        match (self.gr.towers, self.threads) {
+            (false, _) => SMALL,
+            (true, 1) => 16 * LARGE,
+            (true, _) => LARGE,
+        }
+    }
+
     fn reset(&mut self, model: &Gens) {
         self.gens.reset(model);
         self.gens.intern(LOOP, &[]);
         self.gens.intern(ALLP, &[]);
         self.caches.iter_mut().for_each(|c| c.reset());
         self.results.reset();
+        self.faces.clear();
+        self.twists.clear();
     }
 
     /// The computations inside a cartesian product need many generators, of no
     /// use afterwards: they are done in a workspace, emptied when it is too
     /// large for the caches of the processor.
-    fn region(&mut self, m: Mr, deg: u32, g: Gen, out: &mut Vec<Term>) {
+    pub(crate) fn region(&mut self, m: Mr, deg: u32, g: Gen, out: &mut Vec<Term>) {
         let mut w = self.works.pop().unwrap_or_else(|| self.workspace());
-        if w.gens.len() > SMALL {
+        let limit = self.limit();
+        if w.gens.len() > limit {
             w.reset(&self.gens);
         }
         w.gens.update_bases(&self.gens);
@@ -409,9 +646,10 @@ impl Core {
     /// threads, each one in its workspace.  `receive` is called in the present
     /// thread: it gets the number in `v`, the workspace and the image there,
     /// multiplied by the coefficient; in any order.
-    fn parallel(&mut self, m: Mr, deg: u32, v: &[Term],
+    pub(crate) fn parallel(&mut self, m: Mr, deg: u32, v: &[Term],
                 mut receive: impl FnMut(&mut Core, usize, &Gens, &[Term])) {
         let next = AtomicUsize::new(0);
+        let limit = self.limit();
         let chunk = (v.len() / (32 * self.threads)).clamp(1, 256);
         let mut works = std::mem::take(&mut self.works);
         while works.len() < self.threads {
@@ -441,7 +679,7 @@ impl Core {
                                 }
                                 w.give(r);
                                 ends.push((j, terms.len()));
-                                if w.gens.len() > SMALL {
+                                if w.gens.len() > limit {
                                     w.reset(gens);
                                 }
                             }
@@ -480,7 +718,7 @@ impl Core {
         }
         if self.gr.nodes[m].region {
             // the work grows exponentially with the degree
-            if gs.len() >= 2 * self.threads && gs.len() << deg.min(20) >= 1 << 14 {
+            if gs.len() > 1 && gs.len() << deg.min(20) >= 1 << 14 {
                 let v: Vec<Term> = gs.iter().map(|&g| Term { g, c: 1 }).collect();
                 self.parallel(m, deg, &v, |k, j, w, r| {
                     let mut x: Vec<Term> =
@@ -498,6 +736,29 @@ impl Core {
             Op::Sum(ref l) => {
                 for (_, f) in l.clone() {
                     self.prepare(f, deg, gs.clone());
+                }
+                return;
+            }
+            Op::LetterBoth(f, h) => {
+                self.prepare(f, deg, gs.clone());
+                self.prepare(h, deg, gs);
+                return;
+            }
+            Op::LetterProj(_) => return self.prepare_letters(m, BTreeMap::from([(deg, gs)])),
+            Op::LetterDffr(l, q, ..) => {
+                gs.retain(|&g| self.easy_column(m, g).is_none());
+                self.prepare(q, deg, gs.clone());
+                let pairs = self.support(q, deg, &gs);
+                let letters = self.letters_of(&pairs);
+                return self.prepare_letters(l, letters);
+            }
+            Op::WordProj(l) => {
+                let letters = self.letters_of(&gs);
+                return self.prepare_letters(l, letters);
+            }
+            Op::WordDffr(l) => {
+                for (d, v) in self.letters_of(&gs) {
+                    self.prepare(l, d, v);
                 }
                 return;
             }
@@ -592,6 +853,212 @@ impl Core {
         }
     }
 
+    /// The letters of words, according to the degree before the desuspension
+    fn letters_of(&self, words: &[Gen]) -> BTreeMap<u32, Vec<Gen>> {
+        let mut r: BTreeMap<u32, Vec<Gen>> = BTreeMap::new();
+        for &g in words {
+            for p in self.gens.get(ALLP, g).chunks_exact(2) {
+                r.entry(p[0] + 1).or_default().push(p[1]);
+            }
+        }
+        r
+    }
+
+    /// Prepares everything for the images by `m`, a LetterProj, of these letters.
+    fn prepare_letters(&mut self, m: Mr, mut letters: BTreeMap<u32, Vec<Gen>>) {
+        let Op::LetterProj(both) = self.gr.nodes[m].op else { panic!("LetterProj is expected") };
+        let mut seen: crate::towers::Table<u32, ()> = Default::default();
+        // the greatest degree at first: the next letters are usually smaller
+        while let Some((deg, mut gs)) = letters.pop_last() {
+            gs.retain(|&g| self.caches[m].get(g, &self.results).is_none()
+                && seen.insert(g, ()).is_none());
+            if gs.is_empty() {
+                continue;
+            }
+            self.prepare(both, deg, gs.clone());
+            for g in gs {
+                let v = self.image(both, deg, g, 1);
+                for t in &v {
+                    let w = self.gens.get(ALLP, t.g);
+                    if w.len() == 4 {
+                        for p in w.chunks_exact(2) {
+                            letters.entry(p[0] + 1).or_default().push(p[1]);
+                        }
+                    }
+                }
+                self.give(v);
+            }
+        }
+    }
+
+    /// The perturbation `m`, a LetterDffr, on the letter `x`, when the coproduct
+    /// of g x is (g * g) of something.
+    ///
+    /// Let x be the word s1 ... sn: g is multiplicative, g x is the product of the
+    /// g si, and the coproduct of the loop space is multiplicative too.  Hence, if
+    /// the coproduct of each g si is (g * g)(ti), the one of g x is (g * g)(t) where
+    /// t is the product of the ti.  The result is F(g y1) F(g y2) for the terms
+    /// y1 * y2 of t, where F is the perturbed projection, and F(g y) = y, because of
+    /// F o H = 0.  The numerous simplices of g x are not needed.
+    fn easy_column(&mut self, m: Mr, x: Gen) -> Option<Vec<Term>> {
+        let (ALLP, w) = self.gens.words(x) else { return None };
+        // products of the signed words (-1)^eta(w) w, which are multiplicative
+        let mut sum: Tensor = vec![((self.null_allp, self.null_allp), 1)];
+        for p in w.chunks_exact(2) {
+            let letter = self.letter_coproduct(m, p[0], p[1])?;
+            let mut next: HashMap<(Gen, Gen), i32> = HashMap::new();
+            for &((a1, a2), c) in &sum {
+                let odd = self.word_degree(a2);
+                for &((b1, b2), e) in letter.iter() {
+                    let s = sign(odd * self.word_degree(b1));
+                    let key = (self.concatenation(a1, b1), self.concatenation(a2, b2));
+                    let z = next.entry(key).or_insert(0);
+                    *z += mul_c(s * c, e);
+                }
+            }
+            sum = next.into_iter().filter(|x| x.1 != 0).collect();
+        }
+        let s = sign(self.eta(x));
+        let mut v = self.take();
+        for ((a, b), c) in sum {
+            if a != self.null_allp && b != self.null_allp {
+                let (d1, d2) = (self.word_degree(a) - 1, self.word_degree(b) - 1);
+                let g = self.gens.intern(ALLP, &[d1, a, d2, b]);
+                v.push(Term { g, c: -s * sign(self.eta(a) + self.eta(b)) * c });
+            }
+        }
+        normalize(&mut v);
+        Some(v)
+    }
+
+    /// For the word s of one letter: the coproduct t of s, for the signed words,
+    /// if the coproduct of g s is (g * g)(t); this is verified.
+    fn letter_coproduct(&mut self, m: Mr, d: u32, x: Gen) -> Option<Arc<Tensor>> {
+        let s = self.gens.intern(ALLP, &[d, x]);
+        if let Some(r) = self.coproducts.get(&(m, s)) {
+            return r.clone();
+        }
+        let Op::LetterDffr(_, q, f, g) = self.gr.nodes[m].op else { panic!("LetterDffr is expected") };
+        self.prepare_if(q, d, vec![s]);
+        let pairs = self.image(q, d, s, 1);
+        let mut t: HashMap<(Gen, Gen), i32> = HashMap::new();
+        for p in &pairs {
+            let w = self.gens.get(ALLP, p.g);
+            let v1 = self.image(f, w[0] + 1, w[1], p.c);
+            if !v1.is_empty() {
+                let v2 = self.image(f, w[2] + 1, w[3], 1);
+                for a in &v1 {
+                    for b in &v2 {
+                        let z = t.entry((a.g, b.g)).or_insert(0);
+                        *z += mul_c(a.c, b.c);
+                    }
+                }
+                self.give(v2);
+            }
+            self.give(v1);
+        }
+        let mut words: BTreeMap<u32, Vec<Gen>> = BTreeMap::new();
+        for &(a, b) in t.keys() {
+            words.entry(self.word_degree(a)).or_default().push(a);
+            words.entry(self.word_degree(b)).or_default().push(b);
+        }
+        for (d, l) in words {
+            self.prepare_if(g, d, l);
+        }
+        let mut v = self.take();
+        for (&(a, b), &c) in &t {
+            let (d1, d2) = (self.word_degree(a), self.word_degree(b));
+            let v1 = self.image(g, d1, a, c);
+            let v2 = self.image(g, d2, b, 1);
+            for a in &v1 {
+                for b in &v2 {
+                    let g = self.gens.intern(ALLP, &[d1 - 1, a.g, d2 - 1, b.g]);
+                    v.push(Term { g, c: mul_c(a.c, b.c) });
+                }
+            }
+            self.give(v1);
+            self.give(v2);
+        }
+        normalize(&mut v);
+        let r = if v == pairs {
+            let mut t: Tensor = t.into_iter().filter(|x| x.1 != 0)
+                .map(|((a, b), c)| ((a, b), c * sign(self.eta(a) + self.eta(b)))).collect();
+            t.push(((s, self.null_allp), 1));
+            t.push(((self.null_allp, s), 1));
+            Some(Arc::new(t))
+        } else {
+            None
+        };
+        self.give(v);
+        self.give(pairs);
+        self.coproducts.insert((m, s), r.clone());
+        r
+    }
+
+    fn prepare_if(&mut self, m: Mr, deg: u32, gs: Vec<Gen>) {
+        if self.threads > 1 && !self.is_work {
+            self.prepare(m, deg, gs);
+        }
+    }
+
+    fn word_degree(&self, w: Gen) -> u32 {
+        self.gens.get(ALLP, w).chunks_exact(2).map(|p| p[0]).sum()
+    }
+
+    /// The sum of the products: degree of a letter, number of the next ones
+    fn eta(&self, w: Gen) -> u32 {
+        self.gens.get(ALLP, w).chunks_exact(2).rev().enumerate().map(|(i, p)| i as u32 * p[0]).sum()
+    }
+
+    fn concatenation(&mut self, a: Gen, b: Gen) -> Gen {
+        let (wa, wb) = (self.gens.get(ALLP, a), self.gens.get(ALLP, b));
+        self.allp(wa, wb)
+    }
+
+    /// Adds to `out` the product of the images by `m`, a LetterProj, of two letters.
+    fn two_letters(&mut self, m: Mr, pair: &[u32], c: i32, out: &mut Vec<Term>) {
+        let (d1, d2) = (pair[0], pair[2]);
+        // often, the letter of small degree is enough to know that this is null
+        let (u, v);
+        if d1 <= d2 {
+            u = self.image(m, d1 + 1, pair[1], c);
+            v = if u.is_empty() { self.take() } else { self.image(m, d2 + 1, pair[3], 1) };
+        } else {
+            v = self.image(m, d2 + 1, pair[3], 1);
+            u = if v.is_empty() { self.take() } else { self.image(m, d1 + 1, pair[1], c) };
+        }
+        for b in &v {
+            let wb = self.gens.get(ALLP, b.g);
+            let s = sign(d1 * (1 + wb.len() as u32 / 2));
+            for a in &u {
+                let wa = self.gens.get(ALLP, a.g);
+                let g = self.allp(wa, wb);
+                out.push(Term { g, c: mul_c(s * a.c, b.c) });
+            }
+        }
+        self.give(v);
+        self.give(u);
+    }
+
+    /// Adds to `out` the product of the word `w` and of the elements of `vs`.
+    fn word_product(&mut self, vs: &[(u32, Vec<Term>)], w: &mut Vec<u32>, odd: u32, c: i32,
+                    out: &mut Vec<Term>) {
+        // odd = sum of the degrees of the previous letters
+        let Some(((d, v), rest)) = vs.split_first() else {
+            let g = self.gens.intern(ALLP, w);
+            out.push(Term { g, c });
+            return;
+        };
+        for t in v {
+            let n = w.len();
+            let x = self.gens.get(ALLP, t.g);
+            w.extend_from_slice(x);
+            let s = sign(odd * (1 + x.len() as u32 / 2));
+            self.word_product(rest, w, (odd + d) & 1, mul_c(s * c, t.c), out);
+            w.truncate(n);
+        }
+    }
+
     /// The generators of the images by `m`.
     fn support(&mut self, m: Mr, deg: u32, gs: &[Gen]) -> Vec<Gen> {
         let mut r = Vec::new();
@@ -621,8 +1088,10 @@ impl Core {
 
     /// results stored for each node
     pub fn per_node(&self) -> String {
+        let n = self.coproducts.values().filter(|x| x.is_some()).count();
+        eprintln!("letters with a multiplicative coproduct: {n} of {}", self.coproducts.len());
         self.gr.nodes.iter().zip(&self.caches).enumerate()
-            .filter(|(_, (_, c))| c.len() > 0)
+            .filter(|(_, (_, c))| c.len() > 0 || std::env::var_os("KENZO_NATIVE_GRAPH").is_some())
             .map(|(i, (n, c))| format!("{i} {:?}{} {}\n", n.op, if n.region { " region" } else { "" }, c.len()))
 .collect()
     }
@@ -796,7 +1265,8 @@ impl Core {
     /// Adds to `out` the image of the combination `v`, multiplied by `c`.
     pub fn cmb(&mut self, m: Mr, deg: u32, v: &[Term], c: i32, out: &mut Vec<Term>) {
         if self.threads > 1 && !self.is_work && !self.gr.towers {
-            if !self.ready && self.gr.nodes[m].deep && v.len() > 1 && !self.composed(m) {
+            let word = matches!(self.gr.nodes[m].op, Op::WordDffr(_));
+            if !self.ready && self.gr.nodes[m].deep && (v.len() > 1 || word) && !self.composed(m) {
                 self.ready = true;
                 self.prepare(m, deg, v.iter().map(|t| t.g).collect());
                 self.cmb_serial(m, deg, v, c, out);
@@ -808,6 +1278,9 @@ impl Core {
                     out.extend(r.iter().map(|t| Term { g: k.gens.copy(w, t.g), c: mul_c(t.c, c) }))
                 });
             }
+        }
+        if self.threads > 1 && !self.is_work && self.gr.towers && v.len() > 1 {
+            self.prepare_towers(m, deg, v);
         }
         self.cmb_serial(m, deg, v, c, out)
     }
@@ -952,7 +1425,8 @@ impl Core {
             | Op::CobarHrznDffr(_) | Op::LsHatLeftPrtr(_) => -1,
             Op::EzHmtp(_) | Op::Contraction(..) | Op::CobarHmtp(..) | Op::LsLeftH => 1,
             Op::Tnsr(f, h, _) => self.degree(f) + self.degree(h),
-            Op::CobarHrznMrph(..) | Op::SigmaLeft(..) => -1,
+            Op::CobarHrznMrph(..) | Op::SigmaLeft(..) | Op::WordDffr(_) | Op::LetterProj(_) => -1,
+            Op::LetterDffr(..) => -2,
             Op::LsProj(f) => self.degree(f),
             Op::LsHProj(f, _) => self.degree(f) + 1,
             _ => 0, // the degree of a zero morphism does not matter
@@ -1058,6 +1532,79 @@ impl Core {
                     images.into_iter().for_each(|(_, v)| self.give(v));
                     self.give(pairs);
                 }
+            }
+            Op::LetterBoth(f, h) => {
+                let v = self.image(f, deg, g, c);
+                for t in &v {
+                    let g = self.gens.intern(ALLP, &[deg - 1, t.g]);
+                    out.push(Term { g, c: t.c });
+                }
+                self.give(v);
+                self.gen(h, deg, g, c, out);
+            }
+            Op::LetterProj(both) => {
+                let v = self.image(both, deg, g, c);
+                for t in &v {
+                    let w = self.gens.get(ALLP, t.g);
+                    if w.len() == 2 {
+                        out.push(*t);
+                    } else {
+                        // the homotopy of the cobar is - h on a letter
+                        self.two_letters(m, w, -t.c, out);
+                    }
+                }
+                self.give(v);
+            }
+            Op::WordProj(l) => {
+                let w = self.gens.get(ALLP, g);
+                let mut vs = Vec::with_capacity(w.len() / 2);
+                for p in w.chunks_exact(2) {
+                    let v = self.image(l, p[0] + 1, p[1], 1);
+                    if v.is_empty() {
+                        break;
+                    }
+                    vs.push((p[0], v));
+                }
+                if 2 * vs.len() == w.len() {
+                    let mut x = self.take_words();
+                    self.word_product(&vs, &mut x, 0, c, out);
+                    self.words.push(x);
+                }
+                vs.into_iter().for_each(|(_, v)| self.give(v));
+            }
+            Op::LetterDffr(l, q, ..) => {
+                if let Some(v) = self.easy_column(m, g) {
+                    out.extend(v.iter().map(|t| Term { g: t.g, c: mul_c(c, t.c) }));
+                    return;
+                }
+                let v = self.image(q, deg, g, -c);
+                for t in &v {
+                    let pair = self.gens.get(ALLP, t.g);
+                    self.two_letters(l, pair, t.c, out);
+                }
+                self.give(v);
+            }
+            Op::WordDffr(l) => {
+                let w = self.gens.get(ALLP, g);
+                let n = w.len() / 2;
+                let mut before = 0; // sum of the degrees
+                let mut x = self.take_words();
+                for j in 0..n {
+                    let v = self.image(l, w[2 * j] + 1, w[2 * j + 1], c);
+                    for t in &v {
+                        let y = self.gens.get(ALLP, t.g);
+                        x.clear();
+                        x.extend_from_slice(&w[..2 * j]);
+                        x.extend_from_slice(y);
+                        x.extend_from_slice(&w[2 * j + 2..]);
+                        let g = self.gens.intern(ALLP, &x);
+                        let s = sign(y.len() as u32 / 2 * before + (n - 1 - j) as u32);
+                        out.push(Term { g, c: s * t.c });
+                    }
+                    self.give(v);
+                    before += w[2 * j];
+                }
+                self.words.push(x);
             }
             Op::Bndr(sp) => self.boundary(sp, deg, g, c, out),
             Op::Diagonal(sp) => self.aw(sp, sp, deg, (0, g), (0, g), c, out),

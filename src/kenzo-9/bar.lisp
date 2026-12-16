@@ -61,38 +61,41 @@
 (funcall r (abar 3 'a) (abar 3 'a)))
 |#
 
-(DEFUN BAR-BASIS-LENGTH (basis degr length)
-  (declare
-   (type basis basis)
-   (type fixnum degr length))
-  (the list
-       (progn
-         (when (= 1 length)
-           (return-from bar-basis-length
-             (mapcar
-              #'(lambda (item)
-                  (declare (type gnrt item))
-                  (list (brgn degr item)))
-              (funcall basis (1- degr)))))
-         (when (< degr 4)
-           (return-from bar-basis-length +empty-list+))
-         (mapcan
-          #'(lambda (degr1)
-              (declare (type fixnum degr1))
-              (let ((list1 (funcall basis (1- degr1)))
-                    (list2 (bar-basis-length
-                            basis (- degr degr1) (1- length))))
-                (declare (list list1 list2))
-                (mapcan
-                 #'(lambda (item1)
-                     (declare (type gnrt item1))
-                     (mapcar
-                      #'(lambda (item2)
-                          (declare (type iabar item2))
-                          (cons (brgn degr1 item1) item2))
-                      list2))
-                 list1)))
-          (>a-b< 1 (1- degr))))))
+(DEFUN BAR-BASIS-LENGTH (basis degr length &optional (known (make-hash-table)))
+   ;; The words of this length and degree.  KNOWN contains the words already
+   ;; listed, which share their tails: without it, the same shorter words would
+   ;; be listed again for each way to begin.
+   (declare
+      (type basis basis)
+      (type fixnum degr length)
+      (type hash-table known))
+   (the list
+      (let ((key (+ length (ash degr 20))))
+         (declare (type fixnum key))
+         (multiple-value-bind (words found) (gethash key known)
+            (if found
+               words
+               (setf (gethash key known)
+                  (cond
+                     ((= 1 length)
+                        (mapcar
+                           #'(lambda (item)
+                                (declare (type gnrt item))
+                                (list (brgn degr item)))
+                           (funcall basis (1- degr))))
+                     ((< degr (* 2 length)) +empty-list+)
+                     (t
+                        (loop for degr1 fixnum from 2 to (- degr (* 2 (1- length)))
+                              for items = (bar-basis-length basis degr1 1 known)
+                              when items
+                              nconc
+                              (let ((tails (bar-basis-length basis (- degr degr1)
+                                              (1- length) known)))
+                                 (declare (type list tails))
+                                 (loop for item in items
+                                       nconc
+                                       (loop for tail in tails
+                                             collect (cons (first item) tail)))))))))))))
 
 #|
 ()
@@ -121,7 +124,8 @@
        (progn
          (when (eq :locally-effective basis)
            (return-from bar-basis :locally-effective))
-         (flet
+         (let ((known (make-hash-table)))
+          (flet
              ((rslt (degr)
                 (declare (type fixnum degr))
                 (cond ((zerop degr) (list +null-abar+))
@@ -134,9 +138,9 @@
                              #'(lambda (iabar)
                                  (declare (type iabar iabar))
                                  (make-abar :list iabar))
-                             (bar-basis-length basis degr length)))
+                             (bar-basis-length basis degr length known)))
                         (>a-b> 0 (floor degr 2)))))))
-           #'rslt))))
+           #'rslt)))))
 
 #|
 ()

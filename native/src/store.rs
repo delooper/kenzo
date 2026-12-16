@@ -3,7 +3,6 @@
 //! Every generator is a number; two generators are equal iff their numbers are.
 //! Payloads are sequences of u32 in chunks which never move.
 
-use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 
 /// A table filled with `T::default()`.  Large ones ask for huge pages: nearly
@@ -112,7 +111,7 @@ pub const BASES: u32 = 1 << 31;
 
 pub struct Gens {
     bases: Vec<Box<[u32; 3]>>,
-    base_index: HashMap<[u32; 3], u32>,
+    base_index: crate::towers::Table<[u32; 3], u32>,
     data: Arena<u32>,
     at: Vec<u32>,
     hashes: Vec<u32>,
@@ -121,7 +120,7 @@ pub struct Gens {
 
 impl Gens {
     pub fn new() -> Self {
-        Gens { bases: Vec::new(), base_index: HashMap::new(), data: Arena::new(), at: Vec::new(), hashes: Vec::new(), index: vec![0; 1024] }
+        Gens { bases: Vec::new(), base_index: Default::default(), data: Arena::new(), at: Vec::new(), hashes: Vec::new(), index: vec![0; 1024] }
     }
     pub fn len(&self) -> usize {
         self.at.len()
@@ -181,8 +180,14 @@ impl Gens {
         let mut long = Vec::new();
         let v = if w.len() <= 64 { &mut buf[..w.len()] } else { long.resize(w.len(), 0); &mut long[..] };
         v.copy_from_slice(w);
-        for x in v.iter_mut().skip(1).step_by(2) {
-            *x = self.copy(from, *x); // the generators are the words of odd index
+        // the generators are the words of odd index, with two exceptions
+        let start = match kind {
+            crate::towers::ZBAR => w.len(),
+            crate::towers::TAGGED if w[0] == 0 => 2,
+            _ => 1,
+        };
+        for x in v.iter_mut().skip(start).step_by(2) {
+            *x = self.copy(from, *x);
         }
         self.intern(kind, v)
     }

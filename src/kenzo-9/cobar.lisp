@@ -60,36 +60,41 @@
   (funcall r (allp 3 'a) (allp 3 'a)))
 |#
 
-(DEFUN COBAR-BASIS-LENGTH (basis degr length)
+(DEFUN COBAR-BASIS-LENGTH (basis degr length &optional (known (make-hash-table)))
+   ;; The words of this length and degree.  KNOWN contains the words already
+   ;; listed, which share their tails: without it, the same shorter words would
+   ;; be listed again for each way to begin.
    (declare
       (type basis basis)
-      (type fixnum degr length))
+      (type fixnum degr length)
+      (type hash-table known))
    (the list
-      (progn
-	(when (= 1 length)
-	      (return-from cobar-basis-length
-			   (mapcar
-			    #'(lambda (item)
-				(declare (type gnrt item))
-				(list (cbgn degr item)))
-			    (funcall basis (1+ degr)))))                                         
-	(mapcan
-	 #'(lambda (degr1)
-	     (declare (type fixnum degr1))
-	     (let ((list1 (funcall basis (1+ degr1)))
-		   (list2 (cobar-basis-length
-			    basis (- degr degr1) (1- length))))
-	       (declare (list list1 list2))
-	       (mapcan
-		#'(lambda (item1)
-		    (declare (type gnrt item1))
-		    (mapcar
-		     #'(lambda (item2)
-			 (declare (type iallp item2))
-			 (cons (cbgn degr1 item1) item2))
-		     list2))
-		list1)))
-	 (>a-b< 0 degr)))))
+      (let ((key (+ length (ash degr 20))))
+         (declare (type fixnum key))
+         (multiple-value-bind (words found) (gethash key known)
+            (if found
+               words
+               (setf (gethash key known)
+                  (cond
+                     ((= 1 length)
+                        (mapcar
+                           #'(lambda (item)
+                                (declare (type gnrt item))
+                                (list (cbgn degr item)))
+                           (funcall basis (1+ degr))))
+                     ((< degr length) +empty-list+)
+                     (t
+                        (loop for degr1 fixnum from 1 to (- degr (1- length))
+                              for items = (cobar-basis-length basis degr1 1 known)
+                              when items
+                              nconc
+                              (let ((tails (cobar-basis-length basis (- degr degr1)
+                                              (1- length) known)))
+                                 (declare (type list tails))
+                                 (loop for item in items
+                                       nconc
+                                       (loop for tail in tails
+                                             collect (cons (first item) tail)))))))))))))
 
 #|
   (setf basis #'(lambda (degr)
@@ -108,7 +113,8 @@
     (progn
       (when (eq :locally-effective basis)
         (return-from cobar-basis :locally-effective))
-      (flet ((rslt (degr)
+      (let ((known (make-hash-table)))
+       (flet ((rslt (degr)
                    (declare (type fixnum degr))
                    (cond ((minusp degr) +empty-list+)
                          ((zerop degr) (list +null-allp+))
@@ -120,9 +126,9 @@
                                       #'(lambda (iallp)
                                           (declare (type iallp iallp))
                                           (make-allp :list iallp))
-                                    (cobar-basis-length basis degr length)))
+                                    (cobar-basis-length basis degr length known)))
                             (>a-b> 0 degr))))))
-        #'rslt))))
+        #'rslt)))))
    
 #| The following version of the COBAR-BASIS function is
    not correctly compiled with ACL-Unix, probably
