@@ -22,8 +22,15 @@
 
 (DEFVAR *NATIVE* :auto)
 ;; NIL   = never use the native core
-;; :AUTO = use it if the library can be loaded and knows the constructors
-;; T     = the same, but signal an error instead of using Lisp
+;; :AUTO = use it if the library can be loaded and knows the constructors, when
+;;         the computation is long enough, see *NATIVE-THRESHOLD*
+;; T     = use it from the beginning, and signal an error if it is not possible
+
+(DEFVAR *NATIVE-THRESHOLD* 300)
+(DECLAIM (type fixnum *native-threshold*))
+;; The boundary matrices of a chain complex are computed in Lisp until this
+;; number of new results has been needed: to start the native core costs more
+;; than the whole computation for the small ones.
 
 (DEFVAR *NATIVE-VERBOSE* nil)
 
@@ -60,7 +67,10 @@
   (error 'native-unknown :what what))
 
 (DEFVAR *NATIVE-CORES* (make-hash-table :test 'eq))
-;; chain complex -> native core where its boundaries are computed
+;; chain complex -> how its boundaries are computed:
+;;   a native core,
+;;   :LISP, the native core is not able to do it,
+;;   or an integer: in Lisp, for this number of results at most.
 
 (DEFUN NATIVE-RELEASE (&optional chcm)
   ;; gives back the memory used by the native core for chcm, or for every chain
@@ -71,7 +81,7 @@
       for core = (gethash key *native-cores*)
       do (remhash key *native-cores*)
          #+(and sbcl 64-bit)
-         (when core (free-native core)))
+         (when (typep core 'native-core) (free-native core)))
   (values))
 
 #+(and sbcl 64-bit)
@@ -413,40 +423,58 @@
 (DEFUN NATIVE-CORE (chcm degr)
   ;; the same core is used again for the next degrees, its results too
   (let ((core (gethash chcm *native-cores*)))
-    (if (and core (<= (+ degr 4) (nc-dmns core)))
-        core
-      (progn
-        (native-release chcm)
-        (setf (gethash chcm *native-cores*) (make-native (+ degr 8)))))))
+    (unless (and (typep core 'native-core)
+                 (<= (+ degr 4) (nc-dmns core)))
+      (native-release chcm)
+      (setf core (make-native (+ degr 8))
+            (gethash chcm *native-cores*) core)
+      (native-mrph core (dffr chcm))
+      (when *native-verbose*
+        (format t "~&;; Using the native core.~%")))
+    core))
 
 ) ;; #+sbcl
 
-(DEFUN NATIVE-DFFR (chcm degr)
-  ;; NIL, or a function computing the boundary of a generator of degree degr
-  ;; with the native core; that function returns NIL in case of failure.
-  (declare (type chain-complex chcm) (type fixnum degr))
-  (the (or null function)
-    (when (and *native* (native-available-p))
+(DEFUN NATIVE-BNDR (chcm degr gnrt)
+  ;; the boundary of a generator computed by the native core, or NIL
+  (declare (type chain-complex chcm) (type fixnum degr) (type gnrt gnrt)
+           (ignorable degr gnrt))
+  (the (or null cmbn)
+    (handler-bind
+        ((native-unknown
+          #'(lambda (condition)
+              (when *native-verbose*
+                (format t "~&;; ~A~%" condition))
+              (unless (eq *native* t)
+                (native-release chcm)
+                (setf (gethash chcm *native-cores*) :lisp)
+                (return-from native-bndr nil)))))
       #+(and sbcl 64-bit)
-      (flet ((attempt (function)
-               (if (eq *native* :auto)
-                   (handler-case (funcall function)
-                     (native-unknown (condition)
-                       (when *native-verbose*
-                         (format t "~&;; ~A~%" condition))
-                       (native-release chcm)
-                       nil))
-                 (funcall function))))
-        (let ((core (attempt #'(lambda ()
-                                 (let ((core (native-core chcm degr)))
-                                   (native-mrph core (dffr chcm))
-                                   core)))))
-          (when core
-            (when *native-verbose*
-              (format t "~&;; Using the native core.~%"))
-            #'(lambda (gnrt)
-                (when core
-                  (or (attempt #'(lambda ()
-                                   (native-? core (dffr chcm)
-                                             (term-cmbn degr 1 gnrt))))
-                      (setf core nil))))))))))
+      (native-? (native-core chcm degr) (dffr chcm) (term-cmbn degr 1 gnrt))
+      #-(and sbcl 64-bit)
+      (native-unknown "there is no native core for this Lisp"))))
+
+(DEFUN MAT-BNDR (chcm degr gnrt)
+  ;; the boundary of a generator, for CHCM-MAT: in Lisp at first, then by the
+  ;; native core if many results are needed and if it is possible.
+  (declare (type chain-complex chcm) (type fixnum degr) (type gnrt gnrt))
+  (the cmbn
+    (let ((state (cond ((null *native*) :lisp)
+                       ((eq *native* t) :native)
+                       (t (gethash chcm *native-cores* *native-threshold*)))))
+      (when (typep state 'fixnum)
+        (catch 'native-needed
+          (let ((*native-countdown* state)
+                ;; its contents would be wrong after a THROW
+                (*start-stack* *start-stack*))
+            (let ((rslt (? chcm degr gnrt)))
+              (setf (gethash chcm *native-cores*) *native-countdown*)
+              (return-from mat-bndr rslt))))
+        (unless (native-available-p)
+          (setf state :lisp
+                (gethash chcm *native-cores*) :lisp)))
+      (or (and (not (eq state :lisp))
+               (native-bndr chcm degr gnrt))
+          ;; no countdown here, even inside another matrix
+          (let ((*native-countdown* nil))
+            (? chcm degr gnrt))))))

@@ -538,6 +538,11 @@
       (when *results-verbose*
         (format t "~%*CR* -- Cut = ~A -- N = ~A" cut *results-n*)))))
 
+(DEFVAR *NATIVE-COUNTDOWN* nil)
+(DECLAIM (type (or null fixnum) *native-countdown*))
+;; NIL, or how many more results can be computed before the computation of a
+;; boundary matrix goes to the native core, see native.lisp.
+
 (DEFUN MRPH-GNRT (cmpr2 intr degr gnrt store)
   (declare
    (type intr-mrph intr)
@@ -583,6 +588,10 @@
             *start-stack*)
           (when (> (incf *results-n*) *results-max*)
             (clean-results)))
+        (when (and *native-countdown*
+                   (minusp (decf *native-countdown*)))
+          ;; worth the native core, see native.lisp; what is stored remains valid
+          (throw 'native-needed nil))
         value))))
 
 
