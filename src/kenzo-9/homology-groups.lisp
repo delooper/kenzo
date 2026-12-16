@@ -560,50 +560,60 @@
                 (:less (setf hi mid))
                 (:greater (setf lo (1+ mid))))))))))
 
+(DEFUN MAP-BNDR (function chcm n &optional skip)
+  ;; calls (FUNCTION i j c) for every term c of the boundary matrix in dimension
+  ;; n, row i, column j, the columns in increasing order.  SKIP is NIL or a bit
+  ;; vector: the columns with 1 are not computed.
+  ;; -> the numbers of rows and columns
+  (declare
+   (type function function)
+   (type chain-complex chcm)
+   (type fixnum n)
+   (type (or null simple-bit-vector) skip))
+  (when (eq (basis chcm) :locally-effective)
+    (error "CHCM-MAT cannot work with a LOCALLY-EFFECTIVE chain complex."))
+  (let* ((sorc (basis chcm n))
+         (trgt (basis chcm (1- n)))
+         (sorcl (length sorc))
+         (find-row (row-finder trgt (cmpr chcm)))
+         (j 0))
+    (declare
+     (list sorc trgt)
+     (type fixnum sorcl j)
+     (type function find-row))
+    (format t "~%Computing boundary-matrix in dimension ~D.
+Rank of the source-module : ~D.~2%"
+      n sorcl)
+    (dolist (gnrt sorc)
+      (incf j)
+      (unless (and skip (= 1 (sbit skip j)))
+        (when *homology-verbose*
+          (clock)
+          (format t "Computing the boundary of the generator ~D/~D (dimension ~D) :"
+            j sorcl n)
+          (print gnrt))
+        ;; in Lisp or by the native core, see native.lisp
+        (dolist (term (cmbn-list (mat-bndr chcm n gnrt)))
+          (declare (type term term))
+          (funcall function (funcall find-row (gnrt term)) j (cffc term)))
+        (when *homology-verbose*
+          (format t "~%End of computing.~2%"))))
+    (values (length trgt) sorcl)))
+
 (DEFUN CHCM-MAT (chcm n)
   (declare
    (type chain-complex chcm)
    (type fixnum n))
   (when (eq (basis chcm) :locally-effective)
-    (error "CHCMC-MAT cannot work with a LOCALLY-EFFECTIVE chain complex."))
-  (let ((sorc (basis chcm n))
-        (trgt (basis chcm (1- n)))
-        (cmpr (cmpr chcm)))
-    (declare
-     (list sorc trgt)
-     (type cmprf cmpr))
-    (format t "~%Computing boundary-matrix in dimension ~D.
-Rank of the source-module : ~D.~2%"
-      n (length sorc))
-    (let ((sorcl (length sorc))
-          (mat (creer-matrice (length trgt) (length sorc)))
-          (find-row (row-finder trgt cmpr)))
-      (declare
-       (type fixnum sorcl)
-       (type matrice mat)
-       (function find-row))
-      (do ((i 1 (1+ i))
-           (mark sorc (cdr mark)))
-          ((endp mark))
-        (declare
-         (type fixnum i)
-         (list mark))
-        (when *homology-verbose*
-          (clock)
-          (format t "Computing the boundary of the generator ~D/~D (dimension ~D) :"
-            i sorcl n)
-          (print (car mark)))
-          (maj-colonne mat i
-             (mapcar #'(lambda (term)
-                          (declare (type term term))
-                          (list
-                             (funcall find-row (gnrt term))
-                             (cffc term)))
-               ;; in Lisp or by the native core, see native.lisp
-               (cmbn-list (mat-bndr chcm n (car mark)))))
-        (when *homology-verbose*
-          (format t "~%End of computing.~2%")))
-       mat)))
+    (error "CHCM-MAT cannot work with a LOCALLY-EFFECTIVE chain complex."))
+  (let ((mat (creer-matrice (length (basis chcm (1- n))) (length (basis chcm n)))))
+    (declare (type matrice mat))
+    (map-bndr #'(lambda (i j c)
+                  (maj-terme (chercher-hor (baselig mat i) j)
+                             (chercher-ver (basecol mat j) i)
+                             c))
+              chcm n)
+    mat))
 
 #|
 ()
@@ -836,16 +846,27 @@ Rank of the source-module : ~D.~2%"
               (return (abs pivot)))
             (setf ic min-ic)))))))
 
-(DEFUN MATRICE-DIVISORS (mat)
+(DEFUN SPRS-DIVISORS (sprs)
   ;; -> the list of the elementary divisors greater than 1, each one dividing
-  ;; the next one, and the rank.  The matrix is not modified.
-  (declare (type matrice mat))
-  (let ((sprs (matrice-sprs mat)) (rank 0) (divisors nil))
+  ;; the next one, the rank, and two bit vectors: the rows and the columns of
+  ;; the unit pivots, see below.  SPRS is destroyed.
+  (declare (type sprs sprs))
+  (let ((rank 0) (divisors nil) (straight t)
+        (unit-rows (make-array (length (sprs-rows sprs))
+                               :element-type 'bit :initial-element 0))
+        (unit-cols (make-array (length (sprs-cols sprs))
+                               :element-type 'bit :initial-element 0)))
     (declare (type fixnum rank) (type list divisors))
     (loop
       (multiple-value-bind (il ic) (sprs-choose sprs)
         (unless il (return))
         (incf rank)
+        ;; the other pivots can change the bases in a more complicated way
+        (unless (= 1 (abs (the integer (sprs-term sprs il ic))))
+          (setf straight nil))
+        (when straight
+          (setf (sbit unit-rows il) 1
+                (sbit unit-cols ic) 1))
         (let ((divisor (sprs-pivot sprs il ic)))
           (unless (eql divisor 1)
             (push divisor divisors)))))
@@ -856,28 +877,86 @@ Rank of the source-module : ~D.~2%"
         (let ((gcd (gcd (car mark1) (car mark2))))
           (setf (car mark2) (* (car mark1) (floor (car mark2) gcd))
                 (car mark1) gcd))))
-    (values (delete 1 divisors) rank)))
+    (values (delete 1 divisors) rank unit-rows unit-cols)))
 
-(DEFUN HOMOLOGY-DIVISORS (m n)
-  ;; the homology group of (M, N) as a list: n > 1 for Z/nZ, 0 for Z
-  (declare (type matrice m n))
-  (multiple-value-bind (divisors rank-n) (matrice-divisors n)
-    (append divisors
-            (make-list (- (ncol m) rank-n (nth-value 1 (matrice-divisors m)))
-                       :initial-element 0))))
+(DEFUN MATRICE-DIVISORS (mat)
+  ;; -> the list of the elementary divisors greater than 1, each one dividing
+  ;; the next one, and the rank.  The matrix is not modified.
+  (declare (type matrice mat))
+  (multiple-value-bind (divisors rank) (sprs-divisors (matrice-sprs mat))
+    (values divisors rank)))
 
-(defun chcm-homology (cc n)
-  (declare (type chain-complex cc) (type fixnum n))
-  (let ((rsl (homology-divisors (chcm-mat cc n) (chcm-mat cc (1+ n)))))
-    (declare (type list rsl))
+;;;
+;;; The unit pivots of a boundary matrix make a part of the next ones useless,
+;;; because d_n o d_(n+1) = 0.  As long as every pivot is +1 or -1:
+;;;
+;;;   - the pivot (i,j) of d_(n+1) gives a boundary +-g_i + (generators of C_n
+;;;     which are not the row of an earlier pivot).  Its image by d_n is null,
+;;;     so that the column i of d_n is a combination of the other ones: it has
+;;;     not even to be computed.
+;;;   - in the same way, the pivot (i,j) of d_n is in a combination of the rows
+;;;     of d_n, null when multiplied by d_(n+1), so that the row j of d_(n+1)
+;;;     is a combination of the other ones.
+;;;
+;;; The rank and the elementary divisors are the same without these columns or
+;;; without these rows.
+;;;
+
+(DEFUN BNDR-DIVISORS (chcm n &key skip-rows skip-cols)
+  ;; SPRS-DIVISORS of the boundary matrix in dimension n.  SKIP-ROWS and SKIP-COLS are NIL or bit vectors.
+  (declare (type chain-complex chcm) (type fixnum n)
+           (type (or null simple-bit-vector) skip-rows skip-cols))
+  (when (eq (basis chcm) :locally-effective)
+    (error "BNDR-DIVISORS cannot work with a LOCALLY-EFFECTIVE chain complex."))
+  (let* ((nlig (length (the list (basis chcm (1- n)))))
+         (ncol (length (the list (basis chcm n))))
+         (rows (make-array (1+ nlig) :initial-element nil))
+         (cols (make-array (1+ ncol) :initial-element nil))
+         (cnts (make-array (1+ ncol) :initial-element 0))
+         (sprs (make-sprs :rows rows :cols cols :cnts cnts)))
+    (declare (type fixnum nlig ncol) (type simple-vector rows cols cnts))
+    (map-bndr #'(lambda (i j c)
+                  (declare (type fixnum i j))
+                  (unless (and skip-rows (= 1 (sbit skip-rows i)))
+                    (push (cons j c) (svref rows i))
+                    (push i (svref cols j))
+                    (incf (the fixnum (svref cnts j)))))
+              chcm n skip-cols)
+    (do ((i 1 (1+ i)))
+        ((> i nlig))
+      (declare (type fixnum i))
+      (setf (svref rows i) (nreverse (svref rows i)))
+      (sprs-schedule sprs i))
+    (multiple-value-bind (divisors rank unit-rows unit-cols) (sprs-divisors sprs)
+      (values divisors rank unit-rows unit-cols))))
+
+(DEFUN CHCM-HOMOLOGY-NEXT (chcm n &optional rank unit-cols)
+  ;; prints the homology group in dimension n.  RANK and UNIT-COLS are those of
+  ;; d_n if they are known, and those of d_(n+1) are returned, so that each
+  ;; matrix is computed once for consecutive dimensions.
+  (declare (type chain-complex chcm) (type fixnum n))
+  (multiple-value-bind (divisors rank2 unit-rows unit-cols2)
+      (bndr-divisors chcm (1+ n) :skip-rows unit-cols)
+    (declare (type list divisors) (type fixnum rank2))
+    (unless rank
+      (setf rank (nth-value 1 (bndr-divisors chcm n :skip-cols unit-rows))))
     (format t "~3%Homology in dimension ~D :~%" n)
-    (dolist (item rsl)
+    (dolist (item (append divisors
+                          (make-list (- (length (the list (basis chcm n)))
+                                        (the fixnum rank) rank2)
+                                     :initial-element 0)))
       (declare (type integer item))
       (format t "~2%Component Z")
       (unless (zerop item)
-	(format t "/~DZ" item))))
-  (terpri) (terpri)
-  (done))
+        (format t "/~DZ" item)))
+    (terpri) (terpri)
+    (done)
+    (values rank2 unit-cols2)))
+
+(defun chcm-homology (cc n)
+  (declare (type chain-complex cc) (type fixnum n))
+  (chcm-homology-next cc n)
+  (values))
 
 #|
 ()

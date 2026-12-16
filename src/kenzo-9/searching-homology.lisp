@@ -16,10 +16,13 @@
 
 (DEFUN HOMOLOGY (chcm degr1 &optional (degr2 (1+ degr1)))
    (declare (type chain-complex chcm) (type fixnum degr1 degr2))
-   (do ((degr degr1 (1+ degr)))
+   (do ((degr degr1 (1+ degr))
+        (rank nil) (unit-cols nil))
        ((>= degr degr2))
       (declare (type fixnum degr))
-      (chcm-homology (echcm chcm) degr)
+      ;; what is known about a matrix is used again for the next degree
+      (multiple-value-setq (rank unit-cols)
+        (chcm-homology-next (echcm chcm) degr rank unit-cols))
       (terpri) (clock) (terpri)))
 
 (DEFGENERIC SEARCH-EFHM (chcm orgn))
