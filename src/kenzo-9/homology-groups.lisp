@@ -544,6 +544,22 @@
 
 (DEFVAR *HOMOLOGY-VERBOSE* t)
 
+(DEFUN ROW-FINDER (basis cmpr)
+  (declare (type list basis) (type function cmpr))
+  (let* ((v (let ((i 0)) (map 'simple-vector #'(lambda (g) (cons g (incf i))) basis)))
+         (v (sort v #'(lambda (a b) (eq (funcall cmpr (car a) (car b)) :less)))))
+    (declare (type simple-vector v))
+    #'(lambda (g)
+        (let ((lo 0) (hi (length v)))
+          (declare (type fixnum lo hi))
+          (loop
+            (when (>= lo hi) (error "~A is not in the basis." g))
+            (let* ((mid (ash (+ lo hi) -1)) (item (svref v mid)))
+              (ecase (funcall cmpr g (car item))
+                (:equal (return (cdr item)))
+                (:less (setf hi mid))
+                (:greater (setf lo (1+ mid))))))))))
+
 (DEFUN CHCM-MAT (chcm n)
   (declare
    (type chain-complex chcm)
@@ -561,12 +577,11 @@ Rank of the source-module : ~D.~2%"
       n (length sorc))
     (let ((sorcl (length sorc))
           (mat (creer-matrice (length trgt) (length sorc)))
-          (test #'(lambda (gnrt1 gnrt2)
-                    (eq (funcall cmpr gnrt1 gnrt2) :equal))))
+          (find-row (row-finder trgt cmpr)))
       (declare
        (type fixnum sorcl)
        (type matrice mat)
-       (function test))
+       (function find-row))
       (do ((i 1 (1+ i))
            (mark sorc (cdr mark)))
           ((endp mark))
@@ -582,7 +597,7 @@ Rank of the source-module : ~D.~2%"
              (mapcar #'(lambda (term)
                           (declare (type term term))
                           (list
-                             (1+ (position (gnrt term) trgt :test test))
+                             (funcall find-row (gnrt term))
                              (cffc term)))
                ;; in Lisp or by the native core, see native.lisp
                (cmbn-list (mat-bndr chcm n (car mark)))))
