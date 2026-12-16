@@ -59,7 +59,7 @@
 
 #|
 (DEFUN TNSR-PRDC-CMPR (cmpr1 cmpr2)
-   (declare (type cmprf cmpr1 cmpr2))
+   (declare (optimize (safety 0)) (type cmprf cmpr1 cmpr2))
    (flet ((rslt (tnpr1 tnpr2)
              (declare (type tnpr tnpr1 tnpr2))
              (let ((left-cons-1 (cadr tnpr1))
@@ -72,7 +72,7 @@
       (the cmprf #'rslt)))
 |#
 (DEFUN TNSR-PRDC-CMPR (cmpr1 cmpr2)
-  (declare (type cmprf cmpr1 cmpr2))
+  (declare (optimize (safety 0)) (type cmprf cmpr1 cmpr2))
   (flet ((rslt (tnpr1 tnpr2)
            (declare (type tnpr tnpr1 tnpr2))
            (the cmpr

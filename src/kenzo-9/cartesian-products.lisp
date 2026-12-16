@@ -58,7 +58,7 @@
 
 #|
 (DEFUN CRTS-PRDC-CMPR (cmpr1 cmpr2)
-   (declare (type cmprf cmpr1 cmpr2))
+   (declare (optimize (safety 0)) (type cmprf cmpr1 cmpr2))
    (flet ((rslt (crpr1 crpr2)
              (declare (type crpr crpr1 crpr2))
              (the cmpr
@@ -78,7 +78,7 @@
 |#
 
 (DEFUN CRTS-PRDC-CMPR (cmpr1 cmpr2)
-   (declare (type cmprf cmpr1 cmpr2))
+   (declare (optimize (safety 0)) (type cmprf cmpr1 cmpr2))
    (flet ((rslt (crpr1 crpr2)
              (declare (type crpr crpr1 crpr2))
              (the cmpr

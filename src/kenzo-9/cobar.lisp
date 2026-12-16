@@ -32,22 +32,24 @@
 
             
 (DEFUN COBAR-CMPR (cmpr)
-  (declare (type cmprf cmpr))
-  (flet ((rslt (allp1 allp2)
-               (declare (type allp allp1 allp2))
-               (the cmpr
-                 (let ((list1 (allp-list allp1))
-                       (list2 (allp-list allp2)))
-                   (declare (type iallp list1 list2))
-                   (lexico
-                    (f-cmpr (length list1) (length list2))
-                    (maplexico
-                     #'(lambda (cbgn1 cbgn2)
-                         (lexico
-                          (f-cmpr (cdegr cbgn1) (cdegr cbgn2))
-                          (funcall cmpr (cgnrt cbgn1) (cgnrt cbgn2))))
-                     list1 list2))))))
-    (the cmprf #'rslt)))
+  (declare (optimize (safety 0)) (type cmprf cmpr))
+  ;; cbgn-cmpr is defined outside rslt so that its closure is allocated only
+  ;; once, not at every comparison.
+  (flet ((cbgn-cmpr (cbgn1 cbgn2)
+           (declare (type cbgn cbgn1 cbgn2))
+           (lexico
+            (f-cmpr (cdegr cbgn1) (cdegr cbgn2))
+            (funcall cmpr (cgnrt cbgn1) (cgnrt cbgn2)))))
+    (flet ((rslt (allp1 allp2)
+             (declare (type allp allp1 allp2))
+             (the cmpr
+               (let ((list1 (allp-list allp1))
+                     (list2 (allp-list allp2)))
+                 (declare (type iallp list1 list2))
+                 (lexico
+                  (f-cmpr (length list1) (length list2))
+                  (maplexico #'cbgn-cmpr list1 list2))))))
+      (the cmprf #'rslt))))
 
 #|
   (setf r (cobar-cmpr #'s-cmpr))

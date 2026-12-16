@@ -208,6 +208,7 @@
            #:CMBN
            #:CMBN-CMBN
            #:CMBN-OPPS
+           #:DSTR-TERMS-CMBN
            #:DSTR-ADD-TERM-TO-CMBN
            #:F-CMPR
            #:L-CMPR
@@ -474,6 +475,8 @@
            #:FIBRATION-DTAU-D
            #:FIBRATION-DTAU-D-INTR
            #:RIGHT-SERRE-EFHM
+           #:EFHM-AS-HMEQ
+           #:*FIBRATION-TOTAL-EFHM-METHOD*
 
            ;; simplicial-groups.lisp
 

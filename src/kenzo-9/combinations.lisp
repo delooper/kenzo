@@ -12,7 +12,7 @@
 
 
 (DEFUN MAPLEXICO (cmpr list1 list2)
-   (declare
+   (declare (optimize (safety 0))
       (type cmprf cmpr)
       (list list1 list2))
    (the cmpr
@@ -48,7 +48,7 @@
             :greater))))
 
 (DEFUN F-CMPR (n1 n2)
-   (declare (type fixnum n1 n2))
+   (declare (optimize (safety 0)) (type fixnum n1 n2))
    (the cmpr
       (if (< n1 n2)
          :less
@@ -562,6 +562,43 @@
 #|
 (setf c (cmbn 3 4 'a))
 (ncmbn-add #'s-cmpr c c c c c)
+|#
+
+(DEFUN DSTR-TERMS-CMBN (cmpr degr terms)
+   ;; The combination of degree degr, sum of these terms, in any order and
+   ;; possibly with equal generators.  The list terms is destroyed.
+   ;; To be preferred to repeated DSTR-ADD-TERM-TO-CMBN when there can be
+   ;; many terms: n log n comparisons instead of n^2.
+   (declare
+      (type cmprf cmpr)
+      (type fixnum degr)
+      (list terms))
+   (the cmbn
+      (let ((rslt +empty-list+)
+            (mark (stable-sort terms
+                     #'(lambda (term1 term2)
+                          (declare (type term term1 term2))
+                          (eq :less (funcall cmpr (gnrt term1) (gnrt term2)))))))
+         (declare (list rslt mark))
+         (loop
+            (when (endp mark)
+               (return))
+            (with-term (cffc gnrt) (car mark)
+               (pop mark)
+               (loop
+                  (unless (and mark
+                               (eq :equal (funcall cmpr gnrt (-gnrt mark))))
+                     (return))
+                  (setf cffc (+ cffc (-cffc mark)))
+                  (pop mark))
+               (unless (zerop cffc)
+                  (push (term cffc gnrt) rslt))))
+         (make-cmbn :degr degr :list (nreverse rslt)))))
+
+#|
+(dstr-terms-cmbn #'s-cmpr 10 (list (term 3 'f) (term 2 'a) (term 1 'f)))
+(dstr-terms-cmbn #'s-cmpr 10 (list (term 3 'f) (term 2 'a) (term -3 'f)))
+(dstr-terms-cmbn #'s-cmpr 10 +empty-list+)
 |#
 
 (DEFUN DSTR-ADD-TERM-TO-CMBN (cmpr cffc gnrt cmbn)

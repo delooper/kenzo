@@ -98,7 +98,17 @@
 (homology x6 6)
 |#
 
+;; Which effective homology is built for a fibration total space:
+;;   :SERRE  the Serre / Brown-reduction method (FIBRATION-TOTAL-EFHM in serre.lisp),
+;;           as in kenzo-8;
+;;   :DVF    the discrete-vector-field twisted Eilenberg-Zilber reduction above.
+;; :SERRE is the default: on Whitehead towers it is dramatically faster
+;; (pi_5(S^3): 0.05 s instead of > 15 min; pi_6(S^3): 1.2 s instead of > 45 min).
+(DEFVAR *FIBRATION-TOTAL-EFHM-METHOD* :serre)
+
 (DEFMETHOD SEARCH-EFHM (twisted-product (orgn (eql 'fibration-total)))
   (declare (type simplicial-set twisted-product))
   (the effective-homology
-    (twisted-product-efhm twisted-product)))
+    (ecase *fibration-total-efhm-method*
+      (:serre (fibration-total-efhm (second (orgn twisted-product))))
+      (:dvf (twisted-product-efhm twisted-product)))))

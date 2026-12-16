@@ -334,8 +334,10 @@
            (declare (type cmbn cmbn))
            (the cmbn
              (with-cmbn (degr list) cmbn
-               (let ((rslt (zero-cmbn (1+ degr))))
-                 (declare (type cmbn rslt))
+               ;; there can be more than 100000 terms: they are collected, then
+               ;; sorted all at once
+               (let ((terms +empty-list+))
+                 (declare (list terms))
                  (dolist (term list)
                    (declare (type term term))
                    (with-term (cffc tnpr) term
@@ -347,14 +349,15 @@
                            (let ((last-cbgn (car (last allp1))))
                              (declare (type cbgn last-cbgn))
                              (with-cbgn (degrl gmsml) last-cbgn
-                               (dstr-add-term-to-cmbn cmpr
-                                 cffc (tnpr (- degr1 degrl)
-                                            (make-allp :list (butlast allp1))
-                                            (+ degr2 degrl 1)
-                                            (tnpr (1+ degrl) gmsml
-                                                  degr22 loop22))
-                                 rslt)))))))))
-                 rslt)))))
+                               (push
+                                 (term cffc
+                                       (tnpr (- degr1 degrl)
+                                             (make-allp :list (butlast allp1))
+                                             (+ degr2 degrl 1)
+                                             (tnpr (1+ degrl) gmsml
+                                                   degr22 loop22)))
+                                 terms)))))))))
+                 (dstr-terms-cmbn cmpr (1+ degr) (nreverse terms)))))))
       (the intr-mrph #'rslt)))
 
 #|

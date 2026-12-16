@@ -262,7 +262,7 @@
            (type function isof)
            ;;   (function (cmbn) cmbn)
            (type cmprf cmpr)
-           (type morphism isof dffr hh))
+           (type morphism dffr hh))
   (the intr-mrph
     (flet
         ((rslt

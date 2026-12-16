@@ -204,11 +204,21 @@
         :lrdct (trivial-rdct (fibration-total fibration))
 	:rrdct (brown-reduction fibration))))
 
+(DEFUN EFHM-AS-HMEQ (efhm)
+  ;; kenzo-9 lets an effective homology be a chain complex, a reduction
+  ;; or an equivalence; the Serre construction needs an equivalence.
+  (declare (type effective-homology efhm))
+  (the equivalence
+    (etypecase efhm
+      (equivalence efhm)
+      (reduction (build-hmeq :lrdct (trivial-rdct (tcc efhm)) :rrdct efhm))
+      (chain-complex (trivial-hmeq efhm)))))
+
 (DEFUN RIGHT-SERRE-EFHM (fibration
 			   &aux (base (sorc fibration))
 			        (fibre (trgt fibration))
-				(base-efhm (efhm base))
-				(fibre-efhm (efhm fibre))
+				(base-efhm (efhm-as-hmeq (efhm base)))
+				(fibre-efhm (efhm-as-hmeq (efhm fibre)))
 				(uprdc-efhm (tnsr-prdc base-efhm fibre-efhm)))
   (declare
      (type fibration fibration)

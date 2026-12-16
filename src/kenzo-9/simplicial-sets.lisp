@@ -284,7 +284,7 @@
 |#
 
 (DEFUN A-CMPR3 (cmpr absm1 absm2)
-   (declare
+   (declare (optimize (safety 0))
       (type cmprf cmpr)
       (type absm absm1 absm2))
    (the cmpr

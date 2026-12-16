@@ -110,7 +110,7 @@
 |#
 
 (DEFUN LOOP-SPACE-CMPR (cmpr)
-   (declare (type cmprf cmpr))
+   (declare (optimize (safety 0)) (type cmprf cmpr))
    (flet ((2apowr-cmpr (apowr1 apowr2)
            (declare (type apowr apowr1 apowr2))
            (lexico

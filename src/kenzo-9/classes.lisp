@@ -149,6 +149,10 @@
      (grmd :type chain-complex :initarg :grmd :reader grmd)
      ;; EFfective HoMology
      (efhm :type effective-homology :initarg :efhm :accessor efhm)
+     ;; the numbering of the generators, one table per degree
+     ;;   (see GENERATOR NUMBERING in chain-complexes.lisp)
+     (gnrt-tables :type (or null simple-vector) :initform nil
+                  :accessor gnrt-tables)
      ;; IDentification NuMber
      (idnm :type fixnum :initform (incf *idnm-counter*) :reader idnm)
      ;; ORiGiN
@@ -179,7 +183,7 @@
      (?-clnm :type fixnum :initform 0 :accessor ?-clnm)
      ;; ReSuLTS
      (rslts :type simple-vector
-        ;; (vector (vector result))
+        ;; (vector rslt-store)
         :reader rslts)
      ;; IDentification NuMber
      (idnm :type fixnum :initform (incf *idnm-counter*) :reader idnm)

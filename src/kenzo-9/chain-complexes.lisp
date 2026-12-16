@@ -207,14 +207,7 @@
            (declare (type morphism mrph))
            (setf (slot-value mrph 'rslts)
              (ecase strt
-               ((:gnrt :rcrs) (map 'simple-vector
-                                ;; (vector (vector result))
-                                #'(lambda (dummy)
-                                    (declare (ignore dummy))
-                                    (make-array 0
-                                                :adjustable t
-                                                :fill-pointer 0))
-                                (make-list +maximal-dimension+)))
+               ((:gnrt :rcrs) (make-rslts sorc))
                (:cmbn nil)))
            (unless trgt
              (slot-makunbound mrph 'trgt))
@@ -227,6 +220,25 @@
 ;; the time *locally* used to compute some image
 
 (DEFVAR *START-STACK* +empty-list+)
+;; The clock measuring the computing time of each result (used to choose which
+;; results CLEAN-RESULTS forgets), in internal time units.  It is read twice per
+;; computed result, so it must be cheap: with SBCL, GET-INTERNAL-RUN-TIME costs
+;; ~700 ns, and GET-INTERNAL-REAL-TIME is cheap but has a 1 ms resolution, too
+;; coarse here.  The monotonic clock is cheap and precise; it measures elapsed
+;; time, not CPU time.
+
+(DECLAIM (INLINE RESULT-CLOCK))
+(DEFUN RESULT-CLOCK ()
+  #+sbcl
+  (multiple-value-bind (seconds nanoseconds)
+      (sb-unix:clock-gettime sb-unix:clock-monotonic)
+    (declare (type (unsigned-byte 32) seconds nanoseconds))
+    (the fixnum
+      (+ (* seconds internal-time-units-per-second)
+         (truncate nanoseconds
+                   (truncate 1000000000 internal-time-units-per-second)))))
+  #-sbcl
+  (get-internal-run-time))
 
 (DEFPARAMETER +TOO-MUCH-TIME+ -1)
 
@@ -238,6 +250,228 @@
 
 (DEFVAR *RESULTS-VERBOSE* t)
 
+;;;
+;;; GENERATOR NUMBERING
+;;;
+;;; In each degree, a chain complex numbers the generators its morphisms are
+;;; applied to: 0, 1, 2...  The memoized results of a morphism are then a plain
+;;; vector indexed by these numbers.  The numbering is shared by every morphism
+;;; with the same source, so a generator is stored and hashed once, not once
+;;; per morphism.
+;;;
+;;; A number is found by hashing the structure of the generator, but equality
+;;; is always decided by the comparison function of the chain complex.  If two
+;;; equal generators had different hashes, they would only get two numbers
+;;; (a result computed twice), never a wrong result.
+;;;
+;;; Numbers say nothing about the *order* of generators: combinations are
+;;; still sorted by the comparison function.
+;;;
+
+(DEFTYPE GNRT-HASH () '(unsigned-byte 32))
+
+(DEFMACRO MIX-HASH (hash item)
+  `(let ((x (logand (+ (* (the gnrt-hash ,hash) 16777619)
+                       (the gnrt-hash ,item))
+                    #xFFFFFFFF)))
+     (declare (type gnrt-hash x))
+     (logxor x (ash x -15))))
+
+(DEFGENERIC OTHER-GNRT-HASH (gnrt)
+  ;; for the generator types unknown here; any constant is correct, only slow.
+  (:method ((gnrt t)) 1)
+  (:method ((gnrt number)) (logand (sxhash gnrt) #xFFFFFFFF))
+  (:method ((gnrt character)) (logand (sxhash gnrt) #xFFFFFFFF))
+  (:method ((gnrt string)) (logand (sxhash gnrt) #xFFFFFFFF)))
+
+(DEFUN GNRT-HASH (gnrt)
+  (declare (type gnrt gnrt))
+  (the gnrt-hash
+    (macrolet ((fields (seed &rest items)
+                 (let ((form seed))
+                   (dolist (item items form)
+                     (setf form `(mix-hash ,form (gnrt-hash ,item)))))))
+      (typecase gnrt
+        (fixnum (logand (logxor gnrt (ash gnrt -32)) #xFFFFFFFF))
+        (symbol (logand (sxhash gnrt) #xFFFFFFFF))
+        (cons (let ((hash 3))
+                (declare (type gnrt-hash hash))
+                (loop
+                  (setf hash (mix-hash hash (gnrt-hash (car gnrt))))
+                  (setf gnrt (cdr gnrt))
+                  (unless (consp gnrt)
+                    (return (if gnrt (mix-hash hash (gnrt-hash gnrt)) hash))))))
+        (absm (fields 5 (dgop gnrt) (gmsm gnrt)))
+        (crpr (fields 7 (dgop1 gnrt) (gmsm1 gnrt) (dgop2 gnrt) (gmsm2 gnrt)))
+        (tnpr (fields 11 (degr1 gnrt) (gnrt1 gnrt) (degr2 gnrt) (gnrt2 gnrt)))
+        (loop (fields 13 (loop-list gnrt)))
+        (allp (fields 17 (allp-list gnrt)))
+        (gbar (fields 19 (gbar-dmns gnrt) (gbar-list gnrt)))
+        (abar (fields 23 (abar-list gnrt)))
+        (cone (fields 29 (conx gnrt) (icon gnrt)))
+        (bicn (fields 31 (bcnx gnrt) (ibicn gnrt)))
+        (t (other-gnrt-hash gnrt))))))
+
+(DEFSTRUCT (GNRT-TABLE (:constructor make-gnrt-table ()))
+  ;; number -> generator, number -> hash
+  (gnrts (make-array 0) :type simple-vector)
+  (hashes (make-array 0 :element-type 'gnrt-hash)
+          :type (simple-array gnrt-hash (*)))
+  ;; open addressing hash index: 1 + number, or 0 if free; the size is a
+  ;; power of 2, at most half used
+  (index (make-array 0 :element-type 'gnrt-hash)
+         :type (simple-array gnrt-hash (*)))
+  (count 0 :type fixnum)
+  ;; incremented when the generators are renumbered
+  (version 0 :type fixnum)
+  ;; every result store using this numbering
+  (stores +empty-list+ :type list))
+
+(DEFSTRUCT (RSLT-STORE (:constructor make-rslt-store (table)))
+  (table nil :type gnrt-table)
+  ;; number -> result (nil = not stored), number -> computing time
+  (cmbns (make-array 0) :type simple-vector)
+  (rntms (make-array 0 :element-type 'single-float)
+         :type (simple-array single-float (*)))
+  (count 0 :type fixnum))
+
+(DEFUN MAKE-RSLTS (chcm)
+  ;; the (empty) result stores of a new morphism of source chcm
+  (declare (type chain-complex chcm))
+  (the simple-vector
+    (let ((tables (or (gnrt-tables chcm)
+                      (setf (gnrt-tables chcm)
+                        (map-into (make-array +maximal-dimension+)
+                                  #'make-gnrt-table)))))
+      (declare (type simple-vector tables))
+      (map 'simple-vector
+        #'(lambda (table)
+            (declare (type gnrt-table table))
+            (let ((store (make-rslt-store table)))
+              (push store (gnrt-table-stores table))
+              store))
+        tables))))
+
+(DEFUN GNRT-TABLE-REINDEX (table size)
+  (declare (type gnrt-table table) (type fixnum size))
+  (let ((index (make-array size :element-type 'gnrt-hash :initial-element 0))
+        (hashes (gnrt-table-hashes table))
+        (mask (1- size)))
+    (declare (type fixnum mask))
+    (dotimes (number (gnrt-table-count table))
+      (declare (type fixnum number))
+      (let ((i (logand (aref hashes number) mask)))
+        (declare (type fixnum i))
+        (loop (when (zerop (aref index i)) (return))
+              (setf i (logand (1+ i) mask)))
+        (setf (aref index i) (1+ number))))
+    (setf (gnrt-table-index table) index)))
+
+(DEFUN GNRT-NUMBER (cmpr gnrt table)
+  ;; the number of gnrt, a new one if necessary
+  (declare (type cmprf cmpr) (type gnrt gnrt) (type gnrt-table table))
+  (the fixnum
+    (let ((hash (gnrt-hash gnrt))
+          (count (gnrt-table-count table)))
+      (declare (type gnrt-hash hash) (type fixnum count))
+      (when (>= (* 2 (1+ count)) (length (gnrt-table-index table)))
+        (gnrt-table-reindex table (max 16 (* 2 (length (gnrt-table-index table))))))
+      (let* ((index (gnrt-table-index table))
+             (mask (1- (length index)))
+             (i (logand hash mask)))
+        (declare (type fixnum mask i))
+        (loop
+          (let ((number (1- (aref index i))))
+            (declare (type fixnum number))
+            (when (minusp number)
+              (return))
+            (when (= hash (aref (gnrt-table-hashes table) number))
+              (let ((other (svref (gnrt-table-gnrts table) number)))
+                (when (or (eq gnrt other)
+                          (eq :equal (funcall cmpr gnrt other)))
+                  (return-from gnrt-number number)))))
+          (setf i (logand (1+ i) mask)))
+        (when (= count (length (gnrt-table-gnrts table)))
+          (let ((size (max 8 (* 2 count))))
+            (setf (gnrt-table-gnrts table)
+              (replace (make-array size :initial-element nil)
+                       (gnrt-table-gnrts table))
+              (gnrt-table-hashes table)
+              (replace (make-array size :element-type 'gnrt-hash :initial-element 0)
+                       (gnrt-table-hashes table)))))
+        (setf (svref (gnrt-table-gnrts table) count) gnrt
+          (aref (gnrt-table-hashes table) count) hash
+          (aref index i) (1+ count)
+          (gnrt-table-count table) (1+ count))
+        count))))
+
+(DEFUN RSLT-STORE-GET (store number)
+  (declare (type rslt-store store) (type fixnum number))
+  (let ((cmbns (rslt-store-cmbns store)))
+    (if (< number (length cmbns))
+        (svref cmbns number)
+      nil)))
+
+(DEFUN RSLT-STORE-PUT (store number cmbn rntm)
+  (declare (type rslt-store store) (type fixnum number)
+           (type cmbn cmbn) (type single-float rntm))
+  (unless (< number (length (rslt-store-cmbns store)))
+    (let ((size (length (gnrt-table-gnrts (rslt-store-table store)))))
+      (setf (rslt-store-cmbns store)
+        (replace (make-array size :initial-element nil)
+                 (rslt-store-cmbns store))
+        (rslt-store-rntms store)
+        (replace (make-array size :element-type 'single-float :initial-element 0.0)
+                 (rslt-store-rntms store)))))
+  (incf (rslt-store-count store))
+  (setf (aref (rslt-store-rntms store) number) rntm
+    (svref (rslt-store-cmbns store) number) cmbn))
+
+(DEFUN GNRT-TABLE-PURGE (table)
+  ;; Forgets the generators without any stored result, renumbers the others.
+  (declare (type gnrt-table table))
+  (let* ((count (gnrt-table-count table))
+         (stores (gnrt-table-stores table))
+         (old-numbers (make-array count :element-type 'fixnum))
+         (new-count 0))
+    (declare (type fixnum count new-count) (type list stores))
+    (dotimes (number count)
+      (declare (type fixnum number))
+      (when (some #'(lambda (store) (rslt-store-get store number)) stores)
+        (setf (aref old-numbers new-count) number)
+        (incf new-count)))
+    (unless (= new-count count)
+      (let ((size (max 8 (ash 1 (integer-length new-count)))))
+        (declare (type fixnum size))
+        (let ((gnrts (make-array size :initial-element nil))
+              (hashes (make-array size :element-type 'gnrt-hash :initial-element 0)))
+          (dotimes (new new-count)
+            (let ((old (aref old-numbers new)))
+              (setf (svref gnrts new) (svref (gnrt-table-gnrts table) old)
+                (aref hashes new) (aref (gnrt-table-hashes table) old))))
+          (setf (gnrt-table-gnrts table) gnrts
+            (gnrt-table-hashes table) hashes
+            (gnrt-table-count table) new-count))
+        (gnrt-table-reindex table (* 4 size))
+        (dolist (store stores)
+          (declare (type rslt-store store))
+          (if (zerop (rslt-store-count store))
+              (setf (rslt-store-cmbns store) (make-array 0)
+                (rslt-store-rntms store) (make-array 0 :element-type 'single-float))
+            (let ((cmbns (make-array size :initial-element nil))
+                  (rntms (make-array size :element-type 'single-float
+                                     :initial-element 0.0)))
+              (dotimes (new new-count)
+                (let* ((old (aref old-numbers new))
+                       (cmbn (rslt-store-get store old)))
+                  (when cmbn
+                    (setf (svref cmbns new) cmbn
+                      (aref rntms new) (aref (rslt-store-rntms store) old)))))
+              (setf (rslt-store-cmbns store) cmbns
+                (rslt-store-rntms store) rntms)))))
+      (incf (gnrt-table-version table))))
+  (values))
+
 (DEFUN NRESULTS ()
   (the fixnum
     (let ((nrslts 0))
@@ -246,9 +480,9 @@
         (declare (type morphism item))
         (when (eq :gnrt (strt item))
           (map nil
-            #'(lambda (drslt)
-                (declare (vector drslt))
-                (incf nrslts (length drslt)))
+            #'(lambda (store)
+                (declare (type rslt-store store))
+                (incf nrslts (rslt-store-count store)))
             (rslts item))))
       nrslts)))
 
@@ -259,15 +493,13 @@
       (dolist (item *mrph-list*)
         (declare (type morphism item))
         (when (eq :gnrt (strt item))
-          (map nil #'(lambda (drslt)
-                       (declare (vector drslt))
-                       (map nil #'(lambda (rslt)
-                                    (declare (type result rslt))
-                                    (let ((rntm (result-rntm rslt)))
-                                      (declare (integer rntm))
-                                      (when (plusp rntm)
-                                        (push rntm time-list))))
-                         drslt))
+          (map nil #'(lambda (store)
+                       (declare (type rslt-store store))
+                       (map nil #'(lambda (rntm)
+                                    (declare (type single-float rntm))
+                                    (when (plusp rntm)
+                                      (push rntm time-list)))
+                         (rslt-store-rntms store)))
             (rslts item))))
       (sort time-list #'>))))
 
@@ -276,123 +508,100 @@
    (single-float results-coef)
    (special *results-coef* *results-cmlt-tm* *results-n* *results-verbose*))
   (the (values )
-    (let ((cut (* results-coef (/ *results-cmlt-tm* *results-n*))))
-      (declare (single-float cut))
+    (let ((cut (* results-coef (/ *results-cmlt-tm* *results-n*)))
+          (tables +empty-list+))
+      (declare (single-float cut) (type list tables))
       (setf *results-n* 0 *results-cmlt-tm* 0.0)
       (dolist (item *mrph-list*)
         (declare (type morphism item))
         (when (eq :gnrt (strt item))
-            (let ((rslts (rslts item)))
-              (declare (vector rslts))
-              (dotimes (i +maximal-dimension+)
-                (declare (type fixnum i))
-                (let ((rslts-i (aref rslts i))
-                      (output (make-array 0 :adjustable t :fill-pointer 0)))
-                  (declare (vector rslts-i output))
-                  (map nil
-                    #'(lambda (rslt)
-                        (declare (type result rslt))
-                        (let ((rntm (result-rntm rslt)))
-                          (declare (single-float rntm))
-                          (when (> rntm cut)
-                            (incf *results-n*)
-                            (incf *results-cmlt-tm* rntm)
-                            (vector-push-extend rslt output))))
-                    rslts-i)
-                  (setf (aref rslts i) output))))))
+          (map nil
+            #'(lambda (store)
+                (declare (type rslt-store store))
+                (let ((cmbns (rslt-store-cmbns store))
+                      (rntms (rslt-store-rntms store)))
+                  (when (plusp (rslt-store-count store))
+                    (pushnew (rslt-store-table store) tables :test #'eq))
+                  (dotimes (number (length cmbns))
+                    (when (svref cmbns number)
+                      (let ((rntm (aref rntms number)))
+                        (cond ((> rntm cut)
+                               (incf *results-n*)
+                               (incf *results-cmlt-tm* rntm))
+                              (t
+                               (setf (svref cmbns number) nil
+                                 (aref rntms number) 0.0)
+                               (decf (rslt-store-count store)))))))))
+            (rslts item))))
+      (mapc #'gnrt-table-purge tables)
       (when *results-verbose*
         (format t "~%*CR* -- Cut = ~A -- N = ~A" cut *results-n*)))))
 
-
-
-
-(DEFUN MRPH-GNRT (cmpr2 intr degr gnrt strt memory &optional (left -1) (right (fill-pointer memory)))
+(DEFUN MRPH-GNRT (cmpr2 intr degr gnrt store)
   (declare
    (type intr-mrph intr)
    ;; (function (type fixnum gnrt) cmbn)
    (type cmprf cmpr2)
-   (type fixnum degr left right)
+   (type fixnum degr)
    (type gnrt gnrt)
-   (vector memory)
+   (type rslt-store store)
    (special *results-n*)
    (type fixnum *results-n*))
-  (the (values cmbn fixnum)
+  (the cmbn
     ;;; cmbn = image of the generator
-    ;;; fixnum = index "exact" or just "lower" of the maybe stored result
-    (loop
-      (when (= right (1+ left))            ;; the result for gnrt is not available
-        (push (get-internal-run-time) *start-stack*)
-        (let ((value (funcall intr degr gnrt))
-              (runtime (- (get-internal-run-time) (pop *start-stack*))))
-          (declare
-           (type cmbn value)
-           (integer runtime))
-          (if (> runtime +too-much-time+)
-              ;;; the condition deciding whether
-              ;;;   storing must happen
-              (let ((old-length (vector-push-extend nil memory)))
-                (declare (type fixnum old-length))
-                (when (eq strt :rcrs)
-                  (do ((new-right right (1+ new-right)))
-                      ((null (aref memory new-right))
-                       (setf right new-right))
-                    (declare (type fixnum new-right))
-                    (when (eq :less (funcall cmpr2 gnrt (result-gnrt (aref memory new-right))))
-                      (setf right new-right)
-                      (return))))
-                (replace memory memory
-                         :start1 (1+ right) :end1 (1+ old-length)
-                         :start2 right :end2 old-length)
-                (setf (aref memory right)
-                  (make-result
-                   :gnrt gnrt :value value
-                   :clnm 1
-                   :rntm (let ((rntm
-                                (float
-                                 (/ runtime internal-time-units-per-second))))
-                           (declare (single-float rntm))
-                           (incf *results-cmlt-tm* rntm)
-                           rntm)))
-                (mapl #'(lambda (mark)
-                          (declare (cons mark))
-                          (incf (car mark) runtime))
-                  *start-stack*)
-                (when (> (incf *results-n*) *results-max*)
-                  (clean-results))
-                (return (values value right)))
-            (return (values value left)))))
-      (let ((middle (truncate (+ right left) 2)))
-        (declare (type fixnum middle))
-        (ecase (funcall cmpr2 gnrt (result-gnrt (aref memory middle)))
-          (:equal (let ((rslt (aref memory middle)))
-                    (declare (type result rslt))
-			  (incf (result-clnm rslt))
-			  (return (values (result-value rslt) middle))))
-               (:less (setf right middle))
-              (:greater (setf left middle)))))))
+    (let* ((table (rslt-store-table store))
+           (version (gnrt-table-version table))
+           (number (gnrt-number cmpr2 gnrt table))
+           (found (rslt-store-get store number)))
+      (declare (type gnrt-table table) (type fixnum version number)
+               (type (or null cmbn) found))
+      (when found
+        (return-from mrph-gnrt found))
+      (push (result-clock) *start-stack*)
+      (let ((value (funcall intr degr gnrt))
+            (runtime (- (result-clock) (pop *start-stack*))))
+        (declare
+         (type cmbn value)
+         (integer runtime))
+        (when (> runtime +too-much-time+)
+            ;;; the condition deciding whether
+            ;;;   storing must happen
+          (unless (= version (gnrt-table-version table))
+            ;; a cleaning happened during the computation
+            (setf number (gnrt-number cmpr2 gnrt table)))
+          (when (rslt-store-get store number)
+            ;; already stored by a recursive call
+            (return-from mrph-gnrt value))
+          (let ((rntm (float (/ runtime internal-time-units-per-second))))
+            (declare (single-float rntm))
+            (incf *results-cmlt-tm* rntm)
+            (rslt-store-put store number value rntm))
+          (mapl #'(lambda (mark)
+                    (declare (cons mark))
+                    (incf (car mark) runtime))
+            *start-stack*)
+          (when (> (incf *results-n*) *results-max*)
+            (clean-results)))
+        value))))
 
 
-(DEFUN MRPH-CMBN (scmpr2 tcmpr2 intr cmbn strt memory)
+(DEFUN MRPH-CMBN (scmpr2 tcmpr2 intr cmbn store)
   ;;; called only in case of :gnrt or :rcrs strategy.
   (declare (type intr-mrph intr)
            ;; (function (type fixnum gnrt) cmbn)
            (type cmprf scmpr2 tcmpr2)
            (type cmbn cmbn)                    ;;; cmbn is a non-zero one
-           (type strt strt)
-           (vector memory))
-  ;; (vector result)
+           (type rslt-store store))
   (the cmbn
     (with-cmbn (degr list) cmbn
       (let ((n-cmbn-list +empty-list+))
         (declare (list n-cmbn-list))
-        (do ((mark list (cdr mark))
-             (left -1))
+        (do ((mark list (cdr mark)))
             ((endp mark))
           (declare (list mark))
-          (multiple-value-bind (rslt new-left)
-              (mrph-gnrt scmpr2 intr degr (-gnrt mark) strt memory left)
-            (setf left new-left)
-            (push (cons (-cffc mark) rslt) n-cmbn-list)))
+          (push (cons (-cffc mark)
+                      (mrph-gnrt scmpr2 intr degr (-gnrt mark) store))
+                n-cmbn-list))
         (cmbn-cmbn tcmpr2 n-cmbn-list)))))
 
 (DEFUN DO-CONTROL (cmpr cmbn)
@@ -483,7 +692,7 @@
                      (ecase strt
                         ((:gnrt :rcrs)
                          (mrph-gnrt scmpr intr
-                            degr gnrt strt (svref (rslts mrph) degr)))
+                            degr gnrt (svref (rslts mrph) degr)))
                         (:cmbn
                          (funcall intr (term-cmbn degr 1 gnrt))))
 ;;                     (profiler-off mrph)
@@ -556,7 +765,7 @@
                          (if (cmbn-zero-p cmbn)
                              (zero-cmbn (+ (cmbn-degr cmbn) degr))
                            (mrph-cmbn scmpr tcmpr intr
-                                      cmbn strt (svref (rslts mrph) (cmbn-degr cmbn))))
+                                      cmbn (svref (rslts mrph) (cmbn-degr cmbn))))
                        ;;                     (profiler-off mrph)
                        )))))))))
 

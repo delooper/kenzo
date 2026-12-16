@@ -14,6 +14,9 @@
 
 (DEFSTRUCT DELTA cdr)
 
+(DEFMETHOD OTHER-GNRT-HASH ((delta delta))
+  (mix-hash 37 (gnrt-hash (delta-cdr delta))))
+
 (DEFMETHOD PRINT-OBJECT ((delta delta) stream)
   (declare (type stream stream))
   (the delta

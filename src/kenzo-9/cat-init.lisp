@@ -78,8 +78,12 @@
 
 |#
 
+;; When T *at compile time*, every combination returned by a morphism is
+;; checked to be correctly sorted (DO-CONTROL).  This is a debugging aid
+;; costing ~13% of run time on large computations; set it to T and
+;; recompile Kenzo to re-enable the checks.
 (DEFVAR *CMBN-CONTROL*)
-(SETF *CMBN-CONTROL* T)
+(SETF *CMBN-CONTROL* NIL)
 
 #|
 (DEFUN COMPILE-FILES ()

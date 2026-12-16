@@ -168,7 +168,7 @@
 |#
 
 (DEFUN CLASSIFYING-SPACE-CMPR (cmpr)
-  (declare (type cmprf cmpr))
+  (declare (optimize (safety 0)) (type cmprf cmpr))
   (flet
       ((rslt
         (gbar1 gbar2)
