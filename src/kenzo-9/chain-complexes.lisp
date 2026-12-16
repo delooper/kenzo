@@ -15,6 +15,7 @@
                (declare (symbol listname))
                (setf (symbol-value listname) +empty-list+))
     *list-list*)
+  (native-release)
   (done))
 
 (DEFUN HOW-MANY-OBJECTS ()

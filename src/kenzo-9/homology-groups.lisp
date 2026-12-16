@@ -562,11 +562,14 @@ Rank of the source-module : ~D.~2%"
     (let ((sorcl (length sorc))
           (mat (creer-matrice (length trgt) (length sorc)))
           (test #'(lambda (gnrt1 gnrt2)
-                    (eq (funcall cmpr gnrt1 gnrt2) :equal))))
+                    (eq (funcall cmpr gnrt1 gnrt2) :equal)))
+          ;; the native core if it can be used, see native.lisp
+          (native (native-dffr chcm n)))
       (declare
        (type fixnum sorcl)
        (type matrice mat)
-       (function test))
+       (function test)
+       (type (or null function) native))
       (do ((i 1 (1+ i))
            (mark sorc (cdr mark)))
           ((endp mark))
@@ -584,7 +587,8 @@ Rank of the source-module : ~D.~2%"
                           (list
                              (1+ (position (gnrt term) trgt :test test))
                              (cffc term)))
-               (cmbn-list (? chcm n (car mark)))))
+               (cmbn-list (or (and native (funcall native (car mark)))
+                              (? chcm n (car mark))))))
         (when *homology-verbose*
           (format t "~%End of computing.~2%")))
        mat)))

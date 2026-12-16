@@ -124,7 +124,9 @@
                   (declare (type cmbn cmbn))
                   (with-slots (list) (cmbn-select-stts vf cmbn :sorc)
                     (declare (type list list))
-                    (setf list (delete gnrt list :key #'cdr :test #'equalp))
+                    ;; REMOVE and not DELETE: this list can share its end with the
+                    ;; stored boundary of valu.
+                    (setf list (remove gnrt list :key #'cdr :test #'equalp))
                     (unless list
                       (return-from rslt (cmbn 1+degr incd valu)))
                     (setf list

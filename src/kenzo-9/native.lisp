@@ -1,0 +1,452 @@
+;;;  NATIVE  NATIVE  NATIVE  NATIVE  NATIVE  NATIVE  NATIVE  NATIVE
+;;;  NATIVE  NATIVE  NATIVE  NATIVE  NATIVE  NATIVE  NATIVE  NATIVE
+;;;  NATIVE  NATIVE  NATIVE  NATIVE  NATIVE  NATIVE  NATIVE  NATIVE
+
+(IN-PACKAGE #:cat-9)
+
+(PROVIDE "native")
+
+;;;
+;;; Optional evaluation of morphisms by the native core (directory native/,
+;;; written in Rust).
+;;;
+;;; The ORGN slots of chain complexes and morphisms tell how they were
+;;; constructed.  NATIVE-MRPH follows them and constructs the same graph of
+;;; morphisms in the native core.  If some constructor is unknown there, the
+;;; morphism is computed as usual in Lisp: no result ever depends on the
+;;; native core being present.
+;;;
+;;; At present the constructors used by the effective homology of (iterated)
+;;; loop spaces are known, over any simplicial set with an effective basis.
+;;;
+
+(DEFVAR *NATIVE* :auto)
+;; NIL   = never use the native core
+;; :AUTO = use it if the library can be loaded and knows the constructors
+;; T     = the same, but signal an error instead of using Lisp
+
+(DEFVAR *NATIVE-VERBOSE* nil)
+
+(DEFVAR *NATIVE-LIBRARY* nil)
+;; NIL = not yet tried, :MISSING, or the pathname of the loaded library
+
+(DEFUN NATIVE-LIBRARY-PATHNAME ()
+  (merge-pathnames
+   #+darwin "native/target/release/libkenzo_native.dylib"
+   #+win32 "native/target/release/kenzo_native.dll"
+   #-(or darwin win32) "native/target/release/libkenzo_native.so"
+   (asdf:system-source-directory :kenzo)))
+
+(DEFUN NATIVE-AVAILABLE-P ()
+  #-(and sbcl 64-bit) nil
+  #+(and sbcl 64-bit)
+  (progn
+    (unless *native-library*
+      (let ((path (native-library-pathname)))
+        (setf *native-library*
+          (or (and (probe-file path)
+                   (handler-case (progn (sb-alien:load-shared-object path) path)
+                     (error () nil)))
+              :missing))))
+    (not (eq *native-library* :missing))))
+
+(DEFINE-CONDITION NATIVE-UNKNOWN (error)
+  ((what :initarg :what :reader native-unknown-what))
+  (:report (lambda (condition stream)
+             (format stream "The native core cannot compute this: ~A"
+               (native-unknown-what condition)))))
+
+(DEFUN NATIVE-UNKNOWN (what)
+  (error 'native-unknown :what what))
+
+(DEFVAR *NATIVE-CORES* (make-hash-table :test 'eq))
+;; chain complex -> native core where its boundaries are computed
+
+(DEFUN NATIVE-RELEASE (&optional chcm)
+  ;; gives back the memory used by the native core for chcm, or for every chain
+  ;; complex.  Nothing is lost but time if they are needed again.
+  (loop for key in (if chcm
+                       (list chcm)
+                     (loop for key being the hash-keys of *native-cores* collect key))
+      for core = (gethash key *native-cores*)
+      do (remhash key *native-cores*)
+         #+(and sbcl 64-bit)
+         (when core (free-native core)))
+  (values))
+
+#+(and sbcl 64-bit)
+(progn
+
+(DEFSTRUCT (NATIVE-CORE (:conc-name nc-))
+  (handle nil)
+  ;; tables of simplicial sets and morphisms -> native numbers
+  (spaces (make-hash-table :test 'eq))
+  (mrphs (make-hash-table :test 'eq))
+  ;; native number of a leaf -> vector, per dimension, of vectors of simplices
+  (leaves (make-hash-table))
+  ;; the highest dimension of the tables of simplices
+  (dmns 0 :type fixnum))
+
+(DEFMACRO NATIVE-CALL (name type &rest args)
+  ;; args = list of (type value)
+  ;; the library is loaded at run time, hence the search by name
+  `(sb-alien:alien-funcall
+    (sb-alien:sap-alien
+     (sb-sys:int-sap (sb-sys:find-foreign-symbol-address ,name))
+     (function ,type ,@(mapcar #'first args)))
+    ,@(mapcar #'second args)))
+
+(DEFUN NATIVE-ERROR (core)
+  (let ((buffer (make-array 500 :element-type '(unsigned-byte 8))))
+    (sb-sys:with-pinned-objects (buffer)
+      (let ((length (native-call "kz_error" sb-alien:long
+                                 (sb-sys:system-area-pointer (nc-handle core))
+                                 (sb-sys:system-area-pointer (sb-sys:vector-sap buffer))
+                                 (sb-alien:long 500))))
+        (native-unknown (sb-ext:octets-to-string buffer :end length
+                                                 :external-format :utf-8))))))
+
+(DEFUN NATIVE-SEND (core name list)
+  ;; calls a function (handle, integers, number of integers) -> number
+  (let ((data (coerce list '(simple-array (signed-byte 64) (*)))))
+    (sb-sys:with-pinned-objects (data)
+      (let ((rslt (native-call name sb-alien:long
+                               (sb-sys:system-area-pointer (nc-handle core))
+                               (sb-sys:system-area-pointer (sb-sys:vector-sap data))
+                               (sb-alien:long (length data)))))
+        (declare (type fixnum rslt))
+        (when (minusp rslt)
+          (native-error core))
+        rslt))))
+
+(DEFUN MAKE-NATIVE (dmns)
+  (unless (native-available-p)
+    (native-unknown "the library is not available"))
+  (let* ((core (make-native-core
+                :handle (native-call "kz_new" sb-sys:system-area-pointer)
+                :dmns dmns))
+         (handle (nc-handle core)))
+    (sb-ext:finalize core
+      #'(lambda ()
+          (native-call "kz_free" sb-alien:void
+                       (sb-sys:system-area-pointer handle)))
+      :dont-save t)
+    core))
+
+(DEFUN FREE-NATIVE (core)
+  (when (nc-handle core)
+    (sb-ext:cancel-finalization core)
+    (native-call "kz_free" sb-alien:void
+                 (sb-sys:system-area-pointer (shiftf (nc-handle core) nil)))))
+
+;;;
+;;; Generators -> integers.  The translation is directed by the chain complex.
+;;;
+
+(DEFUN NATIVE-LEAF-P (chcm)
+  (and (typep chcm 'simplicial-set)
+       (not (member (first (orgn chcm)) '(loop-space crts-prdc twisted-crts-prdc)))
+       (functionp (basis chcm))))
+
+(DEFUN NATIVE-LEAF-INDEX (core chcm dmns gmsm)
+  (let* ((simplices (gethash (native-space core chcm) (nc-leaves core)))
+         (index (and (< -1 dmns (length simplices))
+                     (position gmsm (svref simplices dmns)
+                       :test #'(lambda (gmsm1 gmsm2)
+                                 (eq :equal (cmpr chcm gmsm1 gmsm2)))))))
+    (or index
+        (native-unknown (list 'simplex gmsm 'of 'dimension dmns 'in chcm)))))
+
+(DEFUN NATIVE-GNRT (core chcm degr gnrt rslt)
+  ;; pushes the code of the generator on the list rslt, in the reverse order
+  (declare (type chain-complex chcm) (type fixnum degr) (type gnrt gnrt)
+           (type list rslt))
+  (flet ((put (item) (push item rslt))
+         (sub (chcm degr gnrt)
+           (setf rslt (native-gnrt core chcm degr gnrt rslt))))
+    (destructuring-bind (&optional maker arg1 arg2 &rest rest) (orgn chcm)
+      (declare (ignore rest))
+      (case maker
+        ((add chcm-vf-reduction-new-bcc)
+         (sub arg1 degr gnrt))
+        (tnsr-prdc
+         (with-tnpr (degr1 gnrt1 degr2 gnrt2) gnrt
+           (put 3)
+           (put degr1) (sub arg1 degr1 gnrt1)
+           (put degr2) (sub arg2 degr2 gnrt2)))
+        (vrtc-cobar
+         (put 4) (put (length (allp-list gnrt)))
+         (dolist (cbgn (allp-list gnrt))
+           (put (cdegr cbgn))
+           (sub arg1 (1+ (cdegr cbgn)) (cgnrt cbgn))))
+        (loop-space
+         (put 1) (put (length (loop-list gnrt)))
+         (dolist (apowr (loop-list gnrt))
+           (with-apowr (dgop gmsm expn) apowr
+             (put dgop)
+             (sub arg1 (- (1+ degr) (logcount dgop)) gmsm)
+             (put expn))))
+        ((crts-prdc twisted-crts-prdc)
+         (when (eq maker 'twisted-crts-prdc)
+           (setf arg2 (loop-space arg1)))
+         (with-crpr (dgop1 gmsm1 dgop2 gmsm2) gnrt
+           (put 2)
+           (put dgop1) (sub arg1 (- degr (logcount dgop1)) gmsm1)
+           (put dgop2) (sub arg2 (- degr (logcount dgop2)) gmsm2)))
+        (t
+         (unless (native-leaf-p chcm)
+           (native-unknown (list 'generator 'of chcm (orgn chcm))))
+         (put 0) (put (native-space core chcm)) (put degr)
+         (put (native-leaf-index core chcm degr gnrt))))))
+  rslt)
+
+(DEFUN NATIVE-BSPN (core smst)
+  ;; the code of the base point
+  (nreverse
+    (cond ((native-leaf-p smst)
+           ;; the base point of some simplicial sets is not defined
+           (unless (= 1 (length (svref (gethash (native-space core smst)
+                                                (nc-leaves core)) 0)))
+             (native-unknown (list 'base 'point 'of smst)))
+           (list 0 0 (native-space core smst) 0))
+          (t (native-gnrt core smst 0 (bspn smst) +empty-list+)))))
+
+(DEFUN NATIVE-CMBN (core chcm cmbn)
+  (with-cmbn (degr list) cmbn
+    (let ((rslt (list (length list))))
+      (dolist (term list)
+        (push (cffc term) rslt)
+        (setf rslt (native-gnrt core chcm degr (gnrt term) rslt)))
+      (nreverse rslt))))
+
+;;;
+;;; Integers -> generators.
+;;;
+
+(DEFUN NATIVE-READ-CMBN (core degr cmpr)
+  ;; the last result computed by the native core
+  (let ((sap (native-call "kz_out" sb-sys:system-area-pointer
+                          (sb-sys:system-area-pointer (nc-handle core))))
+        (at 0)
+        (terms +empty-list+))
+    (declare (type fixnum at) (type list terms))
+    (labels ((next ()
+               (prog1 (the fixnum (sb-sys:signed-sap-ref-64 sap at))
+                 (incf at 8)))
+             (gnrt ()
+               (ecase (next)
+                 (0 (let* ((space (next)) (dmns (next)) (index (next)))
+                      (svref (svref (gethash space (nc-leaves core)) dmns) index)))
+                 (1 (make-loop
+                     :list (loop repeat (next)
+                             collect (let* ((dgop (next)) (gmsm (gnrt)) (expn (next)))
+                                       (apowr dgop gmsm expn)))))
+                 (2 (let* ((dgop1 (next)) (gmsm1 (gnrt)) (dgop2 (next)) (gmsm2 (gnrt)))
+                      (crpr dgop1 gmsm1 dgop2 gmsm2)))
+                 (3 (let* ((degr1 (next)) (gnrt1 (gnrt)) (degr2 (next)) (gnrt2 (gnrt)))
+                      (tnpr degr1 gnrt1 degr2 gnrt2)))
+                 (4 (make-allp
+                     :list (loop repeat (next)
+                             collect (let* ((degr (next)) (gnrt (gnrt)))
+                                       (cbgn degr gnrt))))))))
+      (dotimes (i (next))
+        (let ((cffc (next)))
+          (push (term cffc (gnrt)) terms))))
+    (dstr-terms-cmbn cmpr degr terms)))
+
+;;;
+;;; The graph of simplicial sets and morphisms.
+;;;
+
+(DEFUN NATIVE-SPACE (core smst)
+  (declare (type simplicial-set smst))
+  (or (gethash smst (nc-spaces core))
+      (setf (gethash smst (nc-spaces core))
+        (destructuring-bind (&optional maker arg1 arg2 &rest rest) (orgn smst)
+          (declare (ignore rest))
+          (case maker
+            (loop-space
+             (native-send core "kz_space" (list 1 (native-space core arg1))))
+            (crts-prdc
+             (native-send core "kz_space"
+               (list 2 (native-space core arg1) (native-space core arg2))))
+            (twisted-crts-prdc
+             (native-send core "kz_space"
+               (list 3 (native-space core arg1)
+                     (native-space core (loop-space arg1)))))
+            (t (native-leaf core smst)))))))
+
+(DEFUN NATIVE-LEAF (core smst)
+  ;; a simplicial set with an effective basis is described by tables
+  (unless (native-leaf-p smst)
+    (native-unknown (list 'simplicial-set smst (orgn smst))))
+  (let* ((number (hash-table-count (nc-spaces core)))
+         (size (1+ (nc-dmns core)))
+         (simplices (make-array size))
+         (rslt (list size 0)))
+    (dotimes (dmns size)
+      (setf (svref simplices dmns) (coerce (basis smst dmns) 'simple-vector))
+      (when (> (length (svref simplices dmns)) 100000)
+        (native-unknown (list 'too 'many 'simplices 'in smst))))
+    ;; this number is the one which the core will give, see the assertion
+    (setf (gethash smst (nc-spaces core)) number
+          (gethash number (nc-leaves core)) simplices)
+    (dotimes (dmns size)
+      (push (length (svref simplices dmns)) rslt)
+      (map nil
+        #'(lambda (gmsm)
+            (when (plusp dmns)
+              (dotimes (i (1+ dmns))
+                (with-absm (dgop gmsm2) (face smst i dmns gmsm)
+                  (push dgop rslt)
+                  (setf rslt (native-gnrt core smst (- dmns 1 (logcount dgop))
+                                          gmsm2 rslt)))))
+            (setf rslt
+              (revappend
+               (if (zerop dmns)
+                   (list 0)
+                 (native-cmbn core smst (gnrt-? (bndr smst) dmns gmsm)))
+               rslt)))
+        (svref simplices dmns)))
+    (let ((rslt (native-send core "kz_space" (nreverse rslt))))
+      (assert (= number rslt))
+      rslt)))
+
+(DEFUN NATIVE-MRPH (core mrph)
+  (declare (type morphism mrph))
+  (or (gethash mrph (nc-mrphs core))
+      (setf (gethash mrph (nc-mrphs core))
+        (native-send core "kz_mrph"
+          (cons (if (eq :cmbn (strt mrph)) 0 1)
+                (native-mrph-code core mrph))))))
+
+(DEFUN NATIVE-MRPH-CODE (core mrph)
+  (flet ((m (mrph) (native-mrph core mrph))
+         (s (smst) (native-space core smst))
+         (dgnl (smst)
+           (unless (eq 'diagonal (first (orgn (dgnl smst))))
+             (native-unknown (list 'coproduct (dgnl smst))))
+           (native-mrph core (dgnl smst))))
+    (destructuring-bind (&optional maker arg1 arg2 &rest rest) (orgn mrph)
+      (case maker
+        (zero-mrph (list 0))
+        (idnt-mrph (list 1))
+        (opps (list 2 1 -1 (m arg1)))
+        (n-mrph (list 2 1 arg1 (m arg2)))
+        (2mrph-add (list 2 2 1 (m arg1) 1 (m arg2)))
+        (2mrph-sbtr (list 2 2 1 (m arg1) -1 (m arg2)))
+        (2mrph-cmps (list 3 (m arg1) (m arg2)))
+        (change-sorc-trgt (list 2 1 1 (m arg1)))
+        (bpl-*-sigma (list 4 (m arg1) (m arg2)))
+        (dffr (native-dffr-code core arg1))
+        (diagonal (list 6 (s arg1)))
+        (aw (list 7 (s arg1) (s arg2)))
+        (eml (list 8))
+        (chcm-vf-reduction-h
+         (unless (and (eq arg2 #'ez-vf)
+                      (eq 'crts-prdc (first (orgn arg1))))
+           (native-unknown (orgn mrph)))
+         (list 9 (m (dffr arg1))))
+        (dtau-d (list 10 (s arg1) (s (loop-space arg1))))
+        (crts-contraction
+         (list* 11 (s arg1) (native-bspn core arg1)))
+        (tnsr-prdc
+         (list 13 (m arg1) (m arg2) (if (oddp (degr arg2)) 1 0)))
+        (cobar-hrzn-dffr
+         (unless (eq 'diagonal (first (orgn (cprd arg1))))
+           (native-unknown (list 'coproduct (cprd arg1))))
+         (list 15 (m (cprd arg1))))
+        (vrtc-cobar (list 16 (m arg1)))
+        (hmtp-vrtc-cobar (list 17 (m arg1) (m arg2)))
+        (ls-hat-left-perturbation (list 18 (dgnl arg1)))
+        (ls-pre-left-hmeq-left-reduction-f (list 19))
+        (ls-left-hmeq-left-reduction-g (list* 20 (native-bspn core arg1)))
+        (ls-pre-left-hmeq-left-reduction-h (list 21))
+        (ls-pre-left-hmeq-right-reduction-f (list 22))
+        (ls-pre-left-hmeq-right-reduction-g (list* 23 (native-bspn core arg1)))
+        (t (native-unknown (list* 'morphism maker arg1 arg2 rest)))))))
+
+(DEFUN NATIVE-DFFR-CODE (core chcm)
+  (destructuring-bind (&optional maker arg1 arg2 &rest rest) (orgn chcm)
+    (declare (ignore rest))
+    (cond ((typep chcm 'simplicial-set)
+           (list 5 (native-space core chcm)))
+          (t
+           (case maker
+             (add (list 2 2 1 (native-mrph core (dffr arg1))
+                        1 (native-mrph core arg2)))
+             (tnsr-prdc (list 12 (native-mrph core (dffr arg1))
+                              (native-mrph core (dffr arg2))))
+             (vrtc-cobar (list 14 (native-mrph core (dffr arg1))))
+             (t (native-unknown (list 'differential 'of chcm (orgn chcm)))))))))
+
+(DEFUN NATIVE-? (core mrph cmbn)
+  ;; the image of a combination, computed by the native core
+  (declare (type native-core core) (type morphism mrph) (type cmbn cmbn))
+  (the cmbn
+    (let* ((number (native-mrph core mrph))
+           (degr (cmbn-degr cmbn))
+           (data (coerce (native-cmbn core (sorc mrph) cmbn)
+                         '(simple-array (signed-byte 64) (*)))))
+      (sb-sys:with-pinned-objects (data)
+        (when (minusp (native-call "kz_eval" sb-alien:long
+                        (sb-sys:system-area-pointer (nc-handle core))
+                        (sb-alien:long number)
+                        (sb-alien:long degr)
+                        (sb-sys:system-area-pointer (sb-sys:vector-sap data))
+                        (sb-alien:long (length data))))
+          (native-error core)))
+      (native-read-cmbn core (+ degr (degr mrph)) (cmpr (trgt mrph))))))
+
+(DEFUN NATIVE-STATISTICS (core)
+  (let ((data (make-array 3 :element-type '(signed-byte 64))))
+    (sb-sys:with-pinned-objects (data)
+      (native-call "kz_statistics" sb-alien:long
+                   (sb-sys:system-area-pointer (nc-handle core))
+                   (sb-sys:system-area-pointer (sb-sys:vector-sap data))))
+    (list :results (aref data 0) :generators (aref data 1) :bytes (aref data 2))))
+
+;;;
+;;; The interface with CHCM-MAT.
+;;;
+
+(DEFUN NATIVE-CORE (chcm degr)
+  ;; the same core is used again for the next degrees, its results too
+  (let ((core (gethash chcm *native-cores*)))
+    (if (and core (<= (+ degr 4) (nc-dmns core)))
+        core
+      (progn
+        (native-release chcm)
+        (setf (gethash chcm *native-cores*) (make-native (+ degr 8)))))))
+
+) ;; #+sbcl
+
+(DEFUN NATIVE-DFFR (chcm degr)
+  ;; NIL, or a function computing the boundary of a generator of degree degr
+  ;; with the native core; that function returns NIL in case of failure.
+  (declare (type chain-complex chcm) (type fixnum degr))
+  (the (or null function)
+    (when (and *native* (native-available-p))
+      #+(and sbcl 64-bit)
+      (flet ((attempt (function)
+               (if (eq *native* :auto)
+                   (handler-case (funcall function)
+                     (native-unknown (condition)
+                       (when *native-verbose*
+                         (format t "~&;; ~A~%" condition))
+                       (native-release chcm)
+                       nil))
+                 (funcall function))))
+        (let ((core (attempt #'(lambda ()
+                                 (let ((core (native-core chcm degr)))
+                                   (native-mrph core (dffr chcm))
+                                   core)))))
+          (when core
+            (when *native-verbose*
+              (format t "~&;; Using the native core.~%"))
+            #'(lambda (gnrt)
+                (when core
+                  (or (attempt #'(lambda ()
+                                   (native-? core (dffr chcm)
+                                             (term-cmbn degr 1 gnrt))))
+                      (setf core nil))))))))))

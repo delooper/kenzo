@@ -142,4 +142,5 @@
                        (:file "cs-twisted-products")
                        (:file "cl-space-efhm")
                        (:file "whitehead")
-                       (:file "new-smith")))))))
+                       (:file "new-smith")
+                       (:file "native")))))))
