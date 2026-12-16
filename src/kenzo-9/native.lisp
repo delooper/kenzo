@@ -17,7 +17,9 @@
 ;;; native core being present.
 ;;;
 ;;; At present the constructors used by the effective homology of (iterated)
-;;; loop spaces are known, over any simplicial set with an effective basis.
+;;; loop spaces are known, over any simplicial set with an effective basis, and
+;;; those of the K(Z,n) and K(Z/2,n) and of the total spaces of the fibrations
+;;; HOPF-FIBRATION, Z-WHITEHEAD and Z2-WHITEHEAD.
 ;;;
 
 (DEFVAR *NATIVE* :auto)
@@ -33,6 +35,9 @@
 ;; than the whole computation for the small ones.
 
 (DEFVAR *NATIVE-VERBOSE* nil)
+
+(DEFVAR *NATIVE-THREADS* nil)
+;; the number of threads of the native core, NIL = according to the processor
 
 (DEFVAR *NATIVE-LIBRARY* nil)
 ;; NIL = not yet tried, :MISSING, or the pathname of the loaded library
@@ -83,6 +88,12 @@
          #+(and sbcl 64-bit)
          (when (typep core 'native-core) (free-native core)))
   (values))
+
+;; the algebra CIRCLE and the chain complex Z-CHCM are not simplicial sets, but
+;; their generators are written as simplices of these spaces, see towers.rs.
+(EVAL-WHEN (:compile-toplevel :load-toplevel :execute)
+  (DEFCONSTANT +NATIVE-CIRCLE+ 1000000)
+  (DEFCONSTANT +NATIVE-Z-CHCM+ 1000001))
 
 #+(and sbcl 64-bit)
 (progn
@@ -136,6 +147,9 @@
                 :handle (native-call "kz_new" sb-sys:system-area-pointer)
                 :dmns dmns))
          (handle (nc-handle core)))
+    (native-call "kz_threads" sb-alien:long
+                 (sb-sys:system-area-pointer handle)
+                 (sb-alien:long (or *native-threads* 0)))
     (sb-ext:finalize core
       #'(lambda ()
           (native-call "kz_free" sb-alien:void
@@ -153,9 +167,16 @@
 ;;; Generators -> integers.  The translation is directed by the chain complex.
 ;;;
 
+(DEFUN NATIVE-RP-INFINITY-P (chcm)
+  ;; the infinite projective space is also K(Z/2,1)
+  (equal '(r-proj-space 1 :infinity) (orgn chcm)))
+
 (DEFUN NATIVE-LEAF-P (chcm)
   (and (typep chcm 'simplicial-set)
-       (not (member (first (orgn chcm)) '(loop-space crts-prdc twisted-crts-prdc)))
+       (not (member (first (orgn chcm))
+                    '(loop-space crts-prdc twisted-crts-prdc
+                      k-z-1 classifying-space fibration-total)))
+       (not (native-rp-infinity-p chcm))
        (functionp (basis chcm))))
 
 (DEFUN NATIVE-LEAF-INDEX (core chcm dmns gmsm)
@@ -203,7 +224,47 @@
            (put 2)
            (put dgop1) (sub arg1 (- degr (logcount dgop1)) gmsm1)
            (put dgop2) (sub arg2 (- degr (logcount dgop2)) gmsm2)))
+        (fibration-total
+         (with-crpr (dgop1 gmsm1 dgop2 gmsm2) gnrt
+           (put 2)
+           (put dgop1) (sub (sorc arg1) (- degr (logcount dgop1)) gmsm1)
+           (put dgop2) (sub (trgt arg1) (- degr (logcount dgop2)) gmsm2)))
+        (k-z-1
+         (put 5) (put (length gnrt))
+         (dolist (item gnrt)
+           (unless (typep item 'fixnum)
+             (native-unknown (list 'large 'integer 'in gnrt)))
+           (put item)))
+        (classifying-space
+         (put 6) (put (length (gbar-list gnrt)))
+         (let ((dmns degr))
+           (declare (type fixnum dmns))
+           (dolist (absm (gbar-list gnrt))
+             (decf dmns)
+             (with-absm (dgop gmsm) absm
+               (put dgop)
+               (sub arg1 (- dmns (logcount dgop)) gmsm)))))
+        (vrtc-bar
+         (put 7) (put 0) (put (length (abar-list gnrt)))
+         (dolist (brgn (abar-list gnrt))
+           (with-brgn (degr gnrt) brgn
+             (put degr)
+             (sub arg1 (1- degr) gnrt))))
+        (bicone
+         (with-bicn (bcnx ibicn) gnrt
+           (put 7)
+           (ecase bcnx
+             (:bcnb (put 1) (sub (tcc arg1) degr ibicn))
+             (:bcnc (put 2) (sub (bcc arg1) (1+ degr) ibicn))
+             (:bcnd (put 3) (sub (tcc arg2) degr ibicn)))))
+        (circle
+         (put 0) (put +native-circle+) (put degr) (put 0))
+        (z-chcm
+         (put 0) (put +native-z-chcm+) (put 0) (put 0))
         (t
+         (when (native-rp-infinity-p chcm)
+           (put 0) (put (native-space core chcm)) (put gnrt) (put 0)
+           (return-from native-gnrt rslt))
          (unless (native-leaf-p chcm)
            (native-unknown (list 'generator 'of chcm (orgn chcm))))
          (put 0) (put (native-space core chcm)) (put degr)
@@ -246,7 +307,13 @@
              (gnrt ()
                (ecase (next)
                  (0 (let* ((space (next)) (dmns (next)) (index (next)))
-                      (svref (svref (gethash space (nc-leaves core)) dmns) index)))
+                      (case space
+                        (#.+native-circle+ (if (zerop dmns) '* 's1))
+                        (#.+native-z-chcm+ :z-gnrt)
+                        (t (let ((simplices (gethash space (nc-leaves core))))
+                             (if (eq simplices :rp-infinity)
+                                 dmns
+                               (svref (svref simplices dmns) index)))))))
                  (1 (make-loop
                      :list (loop repeat (next)
                              collect (let* ((dgop (next)) (gmsm (gnrt)) (expn (next)))
@@ -258,7 +325,20 @@
                  (4 (make-allp
                      :list (loop repeat (next)
                              collect (let* ((degr (next)) (gnrt (gnrt)))
-                                       (cbgn degr gnrt))))))))
+                                       (cbgn degr gnrt)))))
+                 (5 (loop repeat (next) collect (next)))
+                 (6 (let ((list (loop repeat (next)
+                                    collect (let* ((dgop (next)) (gmsm (gnrt)))
+                                              (absm dgop gmsm)))))
+                      (make-gbar :dmns (length list) :list list)))
+                 (7 (ecase (next)
+                      (0 (make-abar
+                          :list (loop repeat (next)
+                                    collect (let* ((degr (next)) (gnrt (gnrt)))
+                                              (brgn degr gnrt)))))
+                      (1 (bcnb (gnrt)))
+                      (2 (bcnc (gnrt)))
+                      (3 (bcnd (gnrt))))))))
       (dotimes (i (next))
         (let ((cffc (next)))
           (push (term cffc (gnrt)) terms))))
@@ -284,7 +364,29 @@
              (native-send core "kz_space"
                (list 3 (native-space core arg1)
                      (native-space core (loop-space arg1)))))
-            (t (native-leaf core smst)))))))
+            (k-z-1 (native-send core "kz_space" (list 4)))
+            (classifying-space
+             (native-send core "kz_space" (list 6 (native-space core arg1))))
+            (fibration-total
+             (native-send core "kz_space"
+               (list* 7 (native-space core (sorc arg1)) (native-space core (trgt arg1))
+                      (native-twist core arg1))))
+            (t
+             (if (native-rp-infinity-p smst)
+                 (let ((number (native-send core "kz_space" (list 5))))
+                   (setf (gethash number (nc-leaves core)) :rp-infinity)
+                   number)
+               (native-leaf core smst))))))))
+
+(DEFUN NATIVE-TWIST (core fibration)
+  ;; the code of a twisting operator
+  (destructuring-bind (&optional maker arg1 arg2 &rest rest) (orgn fibration)
+    (declare (ignore rest))
+    (case maker
+      (hopf-fibration (list 0 arg1))
+      (z-whitehead (list 1 (- (degr arg2)) (native-mrph core arg2)))
+      (z2-whitehead (list 2 (- (degr arg2)) (native-mrph core arg2)))
+      (t (native-unknown (list 'fibration fibration (orgn fibration)))))))
 
 (DEFUN NATIVE-LEAF (core smst)
   ;; a simplicial set with an effective basis is described by tables
@@ -352,7 +454,19 @@
         (diagonal (list 6 (s arg1)))
         (aw (list 7 (s arg1) (s arg2)))
         (eml (list 8))
+        ((chcm-vf-reduction-f chcm-vf-reduction-g)
+         ;; the target must be the bar construction of the same group
+         (unless (and (eq 'classifying-space (first (orgn arg1)))
+                      (eq 'add (first (orgn (first rest))))
+                      (equal (list 'vrtc-bar (second (orgn arg1)))
+                             (orgn (second (orgn (first rest))))))
+           (native-unknown (orgn mrph)))
+         (list (if (eq maker 'chcm-vf-reduction-f) 26 27)
+               (s arg1) (m (dffr arg1)) (m (chcm-vf-reduction-h arg1 arg2))))
         (chcm-vf-reduction-h
+         (when (eq 'classifying-space (first (orgn arg1)))
+           ;; the only vector field used here is the one of CS-VF
+           (return-from native-mrph-code (list 28 (s arg1) (m (dffr arg1)))))
          (unless (and (eq arg2 #'ez-vf)
                       (eq 'crts-prdc (first (orgn arg1))))
            (native-unknown (orgn mrph)))
@@ -374,7 +488,62 @@
         (ls-pre-left-hmeq-left-reduction-h (list 21))
         (ls-pre-left-hmeq-right-reduction-f (list 22))
         (ls-pre-left-hmeq-right-reduction-g (list* 23 (native-bspn core arg1)))
+        (chml-clss (native-class-code core mrph arg2))
+        (fibration-dtau-d (list 25 (s (fibration-total arg1))))
+        (bar-hrzn-dffr (list 30 (m (aprd arg1))))
+        ((vrtc-bar bar) (list 31 (m arg1)))
+        (hmtp-vrtc-bar (list 32 (m arg1) (m arg2)))
+        (bar-aprd (list 33))
+        (algebra-product
+         (unless (eq 'circle (first (orgn arg1)))
+           (native-unknown (list 'product 'of arg1 (orgn arg1))))
+         (list 34))
+        (group-multiplication (list 35 (s arg1)))
+        ((k-z-1-grml k-z2-1-grml) (list 35 (s (trgt mrph))))
+        (kz1-rdct-f (list 36))
+        (kz1-rdct-g (list 37))
+        (kz1-rdct-h (list 38))
+        (cmps (native-cmps-code core arg1 arg2 (first rest)))
         (t (native-unknown (list* 'morphism maker arg1 arg2 rest)))))))
+
+(DEFUN NATIVE-CLASS-CODE (core mrph first)
+  ;; a cohomology class is given by its values on the basis
+  (let ((chcm (sorc mrph)) (values +empty-list+) (zeros +empty-list+)
+        (nvalues 0) (nzeros 0))
+    (dolist (gnrt (basis chcm first))
+      (let ((list (cmbn-list (gnrt-? mrph first gnrt))))
+        (cond (list
+               (incf nvalues)
+               (push (cffc (first list)) values)
+               (setf values (native-gnrt core chcm first gnrt values)))
+              (t
+               (incf nzeros)
+               (setf zeros (native-gnrt core chcm first gnrt zeros))))))
+    (append (list 24 first nvalues) (nreverse values)
+            (list nzeros) (nreverse zeros))))
+
+(DEFUN NATIVE-BLOCKS (degr &rest blocks)
+  ;; blocks = list of (source part, target part, sign, morphism number), the
+  ;; parts B, C, D of a bicone are 1, 2, 3, and 0 is for another chain complex.
+  (list* 39 degr (length blocks) (apply #'append blocks)))
+
+(DEFUN NATIVE-CMPS-CODE (core hmeq1 hmeq2 component)
+  ;; see (METHOD CMPS EQUIVALENCE EQUIVALENCE)
+  (flet ((m (&rest mrphs)
+           (reduce #'(lambda (m1 m2) (native-send core "kz_mrph" (list 0 3 m1 m2)))
+                   (mapcar #'(lambda (mrph) (native-mrph core mrph)) mrphs)
+                   :from-end t)))
+    (with-slots ((f1 lf) (g1 lg) (h1 lh) (f2 rf) (g2 rg) (h2 rh)) hmeq1
+    (with-slots ((f3 lf) (g3 lg) (h3 lh) (f4 rf) (g4 rg) (h4 rh)) hmeq2
+      (ecase component
+        (lf (native-blocks 0 (list 1 0 1 (m f1))))
+        (rf (native-blocks 0 (list 3 0 1 (m f4))))
+        (lg (native-blocks 0 (list 0 1 1 (m g1)) (list 0 3 -1 (m g3 f2 g1))))
+        (rg (native-blocks 0 (list 0 3 1 (m g4)) (list 0 1 -1 (m g2 f3 g4))))
+        (lh (native-blocks 1 (list 1 1 1 (m h1)) (list 1 3 -1 (m g3 f2 h1))
+                           (list 2 3 1 (m g3)) (list 3 3 1 (m h3))))
+        (rh (native-blocks 1 (list 3 3 1 (m h4)) (list 3 1 -1 (m g2 f3 h4))
+                           (list 2 1 1 (m g2)) (list 1 1 1 (m h2)))))))))
 
 (DEFUN NATIVE-DFFR-CODE (core chcm)
   (destructuring-bind (&optional maker arg1 arg2 &rest rest) (orgn chcm)
@@ -388,6 +557,14 @@
              (tnsr-prdc (list 12 (native-mrph core (dffr arg1))
                               (native-mrph core (dffr arg2))))
              (vrtc-cobar (list 14 (native-mrph core (dffr arg1))))
+             (circle (list 0))
+             (vrtc-bar (list 29 (native-mrph core (dffr arg1))))
+             (bicone
+              (flet ((m (mrph) (native-mrph core mrph)))
+                (native-blocks -1
+                  (list 1 1 1 (m (dffr (tcc arg1)))) (list 1 2 1 (m (f arg1)))
+                  (list 2 2 -1 (m (dffr (bcc arg1))))
+                  (list 3 2 1 (m (f arg2))) (list 3 3 1 (m (dffr (tcc arg2)))))))
              (t (native-unknown (list 'differential 'of chcm (orgn chcm)))))))))
 
 (DEFUN NATIVE-? (core mrph cmbn)

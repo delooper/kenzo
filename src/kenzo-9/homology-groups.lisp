@@ -598,16 +598,269 @@ Rank of the source-module : ~D.~2%"
 (chcm-mat d 4)
 |#
 
+;;;
+;;; Homology groups without generators: only the rank of one matrix and the
+;;; elementary divisors of the other one are needed.  HOMOLOGIE also computes
+;;; generators and chooses its pivots without looking at the size of the
+;;; matrix, so that its coefficients can have thousands of digits even for
+;;; small sparse matrices.  Here the pivot is among the smallest terms, and
+;;; among them one creating few new terms (Markowitz).
+;;;
+;;; A row is a list of (column . value), the columns increasing.  The rows
+;;; waiting for a pivot are in a heap, ordered by (smallest absolute value,
+;;; length).  Nothing is searched in the whole matrix.
+;;;
+
+(DEFSTRUCT (SPRS (:conc-name sprs-))
+  (rows #() :type simple-vector)
+  ;; column -> rows where it appears; can also contain obsolete ones
+  (cols #() :type simple-vector)
+  ;; column -> number of non-null terms
+  (cnts #() :type simple-vector)
+  ;; heap of entries (min length . row); obsolete entries are discarded when met
+  (heap (make-array 64 :adjustable t :fill-pointer 0) :type vector))
+
+(DEFUN SPRS-LESS (item1 item2)
+  (declare (type cons item1 item2))
+  (let ((min1 (first item1)) (min2 (first item2)))
+    (declare (type integer min1 min2))
+    (or (< min1 min2)
+        (and (= min1 min2)
+             (< (the fixnum (second item1)) (the fixnum (second item2)))))))
+
+(DEFUN SPRS-PUSH (item heap)
+  (declare (type cons item) (type vector heap))
+  (vector-push-extend item heap)
+  (do ((i (1- (length heap))))
+      ((zerop i))
+    (declare (type fixnum i))
+    (let ((parent (ash (1- i) -1)))
+      (unless (sprs-less (aref heap i) (aref heap parent)) (return))
+      (rotatef (aref heap i) (aref heap parent))
+      (setf i parent))))
+
+(DEFUN SPRS-POP (heap)
+  (declare (type vector heap))
+  (let ((rslt (aref heap 0))
+        (last (vector-pop heap))
+        (n (length heap)))
+    (declare (type fixnum n))
+    (when (plusp n)
+      (setf (aref heap 0) last)
+      (do ((i 0))
+          (nil)
+        (declare (type fixnum i))
+        (let ((son (1+ (* 2 i))))
+          (declare (type fixnum son))
+          (when (>= son n) (return))
+          (when (and (< (1+ son) n)
+                     (sprs-less (aref heap (1+ son)) (aref heap son)))
+            (incf son))
+          (unless (sprs-less (aref heap son) (aref heap i)) (return))
+          (rotatef (aref heap i) (aref heap son))
+          (setf i son))))
+    rslt))
+
+(DEFUN SPRS-SCHEDULE (sprs il)
+  ;; to be called when the row il is modified
+  (declare (type sprs sprs) (type fixnum il))
+  (let ((row (svref (sprs-rows sprs) il)))
+    (declare (type list row))
+    (when row
+      (let ((min (abs (the integer (cdar row)))) (length 0))
+        (declare (type integer min) (type fixnum length))
+        (dolist (term row)
+          (incf length)
+          (let ((val (abs (the integer (cdr term)))))
+            (when (< val min) (setf min val))))
+        (sprs-push (list* min length il row) (sprs-heap sprs))))))
+
+(DEFUN MATRICE-SPRS (mat)
+  (declare (type matrice mat))
+  (let* ((nlig (nlig mat)) (ncol (ncol mat))
+         (sprs (make-sprs :rows (make-array (1+ nlig) :initial-element nil)
+                          :cols (make-array (1+ ncol) :initial-element nil)
+                          :cnts (make-array (1+ ncol) :initial-element 0))))
+    (do ((il 1 (1+ il)))
+        ((> il nlig))
+      (let* ((ptl (baselig mat il)) (row nil))
+        (do ((pl (left ptl) (left pl)))
+            ((eq pl ptl))
+          (push (cons (icol pl) (val pl)) row)
+          (push il (svref (sprs-cols sprs) (icol pl)))
+          (incf (svref (sprs-cnts sprs) (icol pl))))
+        (setf (svref (sprs-rows sprs) il) row)
+        (sprs-schedule sprs il)))
+    sprs))
+
+(DEFUN SPRS-ADD-ROW (sprs il1 il2 lambda)
+  ;; row il2 := row il2 + lambda * row il1
+  (declare (type sprs sprs) (type fixnum il1 il2) (type integer lambda))
+  (let* ((rows (sprs-rows sprs)) (cols (sprs-cols sprs)) (cnts (sprs-cnts sprs))
+         (mark1 (svref rows il1)) (mark2 (svref rows il2))
+         (head (list nil)) (tail head))
+    (declare (type list mark1 mark2) (type cons head tail))
+    (flet ((add (term)
+             (setf tail (setf (cdr tail) (list term)))))
+      (declare (inline add))
+      (loop
+        (when (endp mark1)
+          ;; the end is shared, the rows are never modified in place
+          (setf (cdr tail) mark2)
+          (return))
+        (let ((ic1 (caar mark1))
+              (ic2 (if mark2 (caar mark2) most-positive-fixnum)))
+          (declare (type fixnum ic1 ic2))
+          (cond ((< ic2 ic1) (add (pop mark2)))
+                ((< ic1 ic2)
+                 (add (cons ic1 (* lambda (the integer (cdar mark1)))))
+                 (pop mark1)
+                 (push il2 (svref cols ic1))
+                 (incf (the fixnum (svref cnts ic1))))
+                (t
+                 (let ((val (+ (the integer (cdar mark2))
+                               (* lambda (the integer (cdar mark1))))))
+                   (if (zerop val)
+                       (decf (the fixnum (svref cnts ic1)))
+                     (add (cons ic1 val))))
+                 (pop mark1)
+                 (pop mark2))))))
+    (setf (svref rows il2) (cdr head))))
+
+(DEFUN SPRS-TERM (sprs il ic)
+  (declare (type sprs sprs) (type fixnum il ic))
+  (dolist (term (svref (sprs-rows sprs) il) 0)
+    (let ((ic2 (car term)))
+      (declare (type fixnum ic2))
+      (cond ((= ic2 ic) (return (cdr term)))
+            ((> ic2 ic) (return 0))))))
+
+(DEFUN SPRS-COLUMN (sprs ic)
+  ;; the rows where the column ic is present, each one once
+  (declare (type sprs sprs) (type fixnum ic))
+  (let ((rslt (delete-if #'(lambda (il) (eql 0 (sprs-term sprs il ic)))
+                (delete-adjacent-duplicates
+                 (sort (svref (sprs-cols sprs) ic) #'<)))))
+    (setf (svref (sprs-cols sprs) ic) rslt)
+    (copy-list rslt)))
+
+(DEFUN DELETE-ADJACENT-DUPLICATES (list)
+  (do ((mark list))
+      ((endp (cdr mark)) list)
+    (if (eql (car mark) (cadr mark))
+        (setf (cdr mark) (cddr mark))
+      (setf mark (cdr mark)))))
+
+(DEFUN SPRS-CHOOSE (sprs)
+  ;; NIL if the matrix is null, otherwise the row and the column of a pivot
+  (declare (type sprs sprs))
+  (let ((heap (sprs-heap sprs)) (cnts (sprs-cnts sprs))
+        (candidates nil) (min nil)
+        (best-cost nil) (best-il nil) (best-ic nil))
+    (loop
+      (when (or (zerop (length heap))
+                (and min (> (the integer (first (aref heap 0))) min))
+                (>= (length candidates) 8)
+                (and best-cost (zerop best-cost)))
+        (return))
+      (let ((item (sprs-pop heap)))
+        (destructuring-bind (min2 length il . row) item
+          (declare (type fixnum length il))
+          (when (eq row (svref (sprs-rows sprs) il))
+            (push item candidates)
+            (setf min min2)
+            (dolist (term row)
+              (when (= (abs (the integer (cdr term))) min2)
+                (let ((cost (* (1- length)
+                               (1- (the fixnum (svref cnts (car term)))))))
+                  (when (or (null best-cost) (< cost best-cost))
+                    (setf best-cost cost best-il il best-ic (car term))))))))))
+    (dolist (item candidates)
+      (unless (eql (third item) best-il)
+        (sprs-push item heap)))
+    (values best-il best-ic)))
+
+(DEFUN SPRS-PIVOT (sprs il ic)
+  ;; isolates a term by row and column operations, removes its row and its
+  ;; column, and returns its absolute value.
+  (declare (type sprs sprs) (type fixnum il ic))
+  (let ((rows (sprs-rows sprs)) (cnts (sprs-cnts sprs)) (modified nil))
+    (loop
+      (let ((pivot (sprs-term sprs il ic)) (min nil) (min-il nil))
+        (declare (type integer pivot))
+        ;; the column
+        (dolist (il2 (sprs-column sprs ic))
+          (unless (eql il2 il)
+            (sprs-add-row sprs il il2
+                          (- (round (the integer (sprs-term sprs il2 ic)) pivot)))
+            (pushnew il2 modified)
+            (let ((rest (abs (the integer (sprs-term sprs il2 ic)))))
+              (when (and (plusp rest) (or (null min) (< rest min)))
+                (setf min rest min-il il2)))))
+        (if min
+            (progn (pushnew il modified) (setf il min-il))
+          ;; the column is null elsewhere: the column operations modify this
+          ;; row only
+          (let ((row nil) (min nil) (min-ic nil))
+            (dolist (term (svref rows il))
+              (destructuring-bind (ic2 . val) term
+                (let ((rest (if (eql ic2 ic) val (nth-value 1 (round val pivot)))))
+                  (declare (type integer rest))
+                  (cond ((zerop rest) (decf (the fixnum (svref cnts ic2))))
+                        (t
+                         (push (cons ic2 rest) row)
+                         (unless (eql ic2 ic)
+                           (when (or (null min) (< (abs rest) min))
+                             (setf min (abs rest) min-ic ic2))))))))
+            (setf (svref rows il) (nreverse row))
+            (unless min
+              (decf (the fixnum (svref cnts ic)))
+              (setf (svref rows il) nil)
+              (dolist (il2 modified)
+                (sprs-schedule sprs il2))
+              (return (abs pivot)))
+            (setf ic min-ic)))))))
+
+(DEFUN MATRICE-DIVISORS (mat)
+  ;; -> the list of the elementary divisors greater than 1, each one dividing
+  ;; the next one, and the rank.  The matrix is not modified.
+  (declare (type matrice mat))
+  (let ((sprs (matrice-sprs mat)) (rank 0) (divisors nil))
+    (declare (type fixnum rank) (type list divisors))
+    (loop
+      (multiple-value-bind (il ic) (sprs-choose sprs)
+        (unless il (return))
+        (incf rank)
+        (let ((divisor (sprs-pivot sprs il ic)))
+          (unless (eql divisor 1)
+            (push divisor divisors)))))
+    (do ((mark1 divisors (cdr mark1)))
+        ((endp mark1))
+      (do ((mark2 (cdr mark1) (cdr mark2)))
+          ((endp mark2))
+        (let ((gcd (gcd (car mark1) (car mark2))))
+          (setf (car mark2) (* (car mark1) (floor (car mark2) gcd))
+                (car mark1) gcd))))
+    (values (delete 1 divisors) rank)))
+
+(DEFUN HOMOLOGY-DIVISORS (m n)
+  ;; the homology group of (M, N) as a list: n > 1 for Z/nZ, 0 for Z
+  (declare (type matrice m n))
+  (multiple-value-bind (divisors rank-n) (matrice-divisors n)
+    (append divisors
+            (make-list (- (ncol m) rank-n (nth-value 1 (matrice-divisors m)))
+                       :initial-element 0))))
+
 (defun chcm-homology (cc n)
   (declare (type chain-complex cc) (type fixnum n))
-  (let ((rsl (homologie (chcm-mat cc n) (chcm-mat cc (1+ n)))))
-    (declare (type list rsl))    
+  (let ((rsl (homology-divisors (chcm-mat cc n) (chcm-mat cc (1+ n)))))
+    (declare (type list rsl))
     (format t "~3%Homology in dimension ~D :~%" n)
     (dolist (item rsl)
-      (declare (type list item))
+      (declare (type integer item))
       (format t "~2%Component Z")
-      (unless (zerop (first item)) 
-	(format t "/~DZ" (first item)))))
+      (unless (zerop item)
+	(format t "/~DZ" item))))
   (terpri) (terpri)
   (done))
 

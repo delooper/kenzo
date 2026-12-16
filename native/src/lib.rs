@@ -10,13 +10,17 @@
 mod core;
 mod dgop;
 mod store;
+mod towers;
 
 use crate::core::*;
 use crate::store::*;
+use crate::towers::*;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub struct Handle {
     core: Core,
+    worker: Option<Worker>,
     out: Vec<i64>,
     error: String,
     /// set by an error: the tables may be incoherent
@@ -24,7 +28,39 @@ pub struct Handle {
 }
 
 /// Deep recursions are normal here; the memory is only reserved.
-const STACK: usize = 1 << 30;
+pub(crate) const STACK: usize = 1 << 30;
+
+type Job = Box<dyn FnOnce() -> i64 + Send>;
+
+/// A thread with a large stack, which waits for the evaluations.
+struct Worker {
+    jobs: Sender<Job>,
+    results: Receiver<std::thread::Result<i64>>,
+}
+
+impl Worker {
+    fn new() -> Self {
+        let (jobs, r) = channel::<Job>();
+        let (s, results) = channel();
+        std::thread::Builder::new().stack_size(STACK)
+            .spawn(move || {
+                for job in r {
+                    if s.send(catch_unwind(AssertUnwindSafe(job))).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("cannot start the evaluation thread");
+        Worker { jobs, results }
+    }
+    fn run<'a>(&self, job: impl FnOnce() -> i64 + Send + 'a) -> std::thread::Result<i64> {
+        let job: Box<dyn FnOnce() -> i64 + Send + 'a> = Box::new(job);
+        // the job is finished, and dropped, before the end of this function
+        let job: Job = unsafe { std::mem::transmute(job) };
+        self.jobs.send(job).expect("no evaluation thread");
+        self.results.recv().expect("no evaluation thread")
+    }
+}
 
 struct Reader<'a>(&'a [i64], usize);
 
@@ -40,7 +76,7 @@ impl Reader<'_> {
         match self.next() {
             0 => {
                 let w = [self.u(), self.u(), self.u()];
-                k.gens.intern(BASE, &w)
+                k.gens.base(w)
             }
             1 => {
                 let n = self.u();
@@ -64,6 +100,34 @@ impl Reader<'_> {
                     w.extend([d, self.gen(k)]);
                 }
                 k.gens.intern(ALLP, &w)
+            }
+            5 => {
+                let n = self.u();
+                let w: Vec<u32> = (0..n)
+                    .map(|_| i32::try_from(self.next()).expect("coefficient overflow") as u32)
+                    .collect();
+                k.gens.intern(ZBAR, &w)
+            }
+            6 => {
+                let n = self.u();
+                let mut w = Vec::new();
+                for _ in 0..n {
+                    let d = self.u();
+                    w.extend([d, self.gen(k)]);
+                }
+                k.gens.intern(GBAR, &w)
+            }
+            7 => {
+                let mut w = vec![self.u()];
+                if w[0] == 0 {
+                    for _ in 0..self.u() {
+                        let d = self.u();
+                        w.extend([d, self.gen(k)]);
+                    }
+                } else {
+                    w.push(self.gen(k));
+                }
+                k.gens.intern(TAGGED, &w)
             }
             t => panic!("bad generator tag {t}"),
         }
@@ -94,8 +158,17 @@ fn write_gen(k: &Core, g: Gen, out: &mut Vec<i64>) {
                 out.push(e as i64);
             }
         }
+        ZBAR => {
+            out.push(w.len() as i64);
+            out.extend(w.iter().map(|&x| x as i32 as i64));
+        }
+        TAGGED if w[0] != 0 => {
+            out.push(w[0] as i64);
+            write_gen(k, w[1], out);
+        }
         _ => {
-            if kind == ALLP {
+            let w = if kind == TAGGED { out.push(0); &w[1..] } else { w };
+            if kind == ALLP || kind == GBAR || kind == TAGGED {
                 out.push(w.len() as i64 / 2);
             }
             for p in w.chunks_exact(2) {
@@ -133,9 +206,9 @@ unsafe fn args<'a>(p: *const i64, n: i64) -> &'a [i64] {
 
 #[no_mangle]
 pub extern "C" fn kz_new() -> *mut Handle {
-    std::panic::set_hook(Box::new(|_| {})); // errors are reported to Lisp
+    if std::env::var_os("KENZO_NATIVE_DEBUG").is_none() { std::panic::set_hook(Box::new(|_| {})); } // errors are reported to Lisp
     Box::into_raw(Box::new(Handle {
-        core: Core::new(), out: Vec::new(), error: String::new(), broken: false,
+        core: Core::new(), worker: None, out: Vec::new(), error: String::new(), broken: false,
     }))
 }
 
@@ -144,6 +217,21 @@ pub extern "C" fn kz_new() -> *mut Handle {
 #[no_mangle]
 pub unsafe extern "C" fn kz_free(h: *mut Handle) {
     drop(Box::from_raw(h));
+}
+
+/// The number of threads; 0 = chosen from the number of processors.
+/// # Safety
+/// `h` comes from `kz_new`.
+#[no_mangle]
+pub unsafe extern "C" fn kz_threads(h: *mut Handle, n: i64) -> i64 {
+    let n = if n > 0 {
+        n as usize
+    } else {
+        // half of them are usually the second thread of the same core
+        std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)).min(16)
+    };
+    (*h).core.threads = n;
+    n as i64
 }
 
 /// Adds a space: 0 (a leaf, followed by its tables) | 1 base | 2 a b | 3 base loop-space.
@@ -175,10 +263,9 @@ pub unsafe extern "C" fn kz_space(h: *mut Handle, p: *const i64, n: i64) -> i64 
             1 => Space::Loop(r.u() as Sp),
             2 => Space::Crts(r.u() as Sp, r.u() as Sp),
             3 => Space::Twisted(r.u() as Sp, r.u() as Sp),
-            t => panic!("bad space tag {t}"),
+            t => Space::Tower(TSpace::read(t, || r.next())),
         };
-        k.spaces.push(s);
-        k.spaces.len() as i64 - 1
+        k.add_space(s) as i64
     })
 }
 
@@ -222,6 +309,35 @@ pub unsafe extern "C" fn kz_mrph(h: *mut Handle, p: *const i64, n: i64) -> i64 {
             21 => Op::LsLeftH,
             22 => Op::LsRightF,
             23 => Op::LsRightG(r.gen(k)),
+            24 => {
+                let d = r.u();
+                let v = r.cmb(k);
+                let known = v.iter().map(|t| (t.g, t.c));
+                // the generators where the class is null come after
+                let zeros: Vec<Gen> = (0..r.u()).map(|_| r.gen(k)).collect();
+                let all = known.chain(zeros.into_iter().map(|g| (g, 0))).collect();
+                Op::Tower(TOp::Class(d, std::sync::Arc::new(all)))
+            }
+            25 => Op::Tower(TOp::FibrationDtauD(m(&mut r))),
+            26 => Op::Tower(TOp::CsF(m(&mut r), m(&mut r), m(&mut r))),
+            27 => Op::Tower(TOp::CsG(m(&mut r), m(&mut r), m(&mut r))),
+            28 => Op::Tower(TOp::CsH(m(&mut r), m(&mut r))),
+            29 => Op::Tower(TOp::BarVrtcDffr(m(&mut r))),
+            30 => Op::Tower(TOp::BarHrznDffr(m(&mut r))),
+            31 => Op::Tower(TOp::BarMrph(m(&mut r))),
+            32 => Op::Tower(TOp::BarHmtp(m(&mut r), m(&mut r))),
+            33 => Op::Tower(TOp::BarAprd),
+            34 => Op::Tower(TOp::CircleAprd),
+            35 => Op::Tower(TOp::GroupProduct(m(&mut r))),
+            36 => Op::Tower(TOp::Kz1F),
+            37 => Op::Tower(TOp::Kz1G),
+            38 => Op::Tower(TOp::Kz1H),
+            39 => {
+                let d = r.next() as i32;
+                let n = r.u();
+                let l = (0..n).map(|_| (r.u(), r.u(), r.next() as i32, r.u() as Mr)).collect();
+                Op::Tower(TOp::Blocks(std::sync::Arc::new(l), d))
+            }
             t => panic!("bad morphism code {t}"),
         };
         k.add_node(op, store) as i64
@@ -237,26 +353,23 @@ pub unsafe extern "C" fn kz_mrph(h: *mut Handle, p: *const i64, n: i64) -> i64 {
 pub unsafe extern "C" fn kz_eval(h: *mut Handle, m: i64, deg: i64, p: *const i64, n: i64) -> i64 {
     let a = args(p, n);
     guarded(h, move |h| {
-        std::thread::scope(|s| {
-            std::thread::Builder::new().stack_size(STACK)
-                .spawn_scoped(s, || {
-                    let k = &mut h.core;
-                    let v = Reader(a, 0).cmb(k);
-                    let mut w = Vec::new();
-                    k.cmb(m as Mr, deg as u32, &v, 1, &mut w);
-                    normalize(&mut w);
-                    h.out.clear();
-                    h.out.push(w.len() as i64);
-                    for t in &w {
-                        h.out.push(t.c as i64);
-                        write_gen(k, t.g, &mut h.out);
-                    }
-                    h.out.len() as i64
-                })
-                .expect("cannot start the evaluation thread")
-                .join()
-                .unwrap_or_else(|e| std::panic::resume_unwind(e))
-        })
+        let worker = h.worker.take().unwrap_or_else(Worker::new);
+        let r = worker.run(|| {
+            let k = &mut h.core;
+            let v = Reader(a, 0).cmb(k);
+            let mut w = Vec::new();
+            k.cmb(m as Mr, deg as u32, &v, 1, &mut w);
+            normalize(&mut w);
+            h.out.clear();
+            h.out.push(w.len() as i64);
+            for t in &w {
+                h.out.push(t.c as i64);
+                write_gen(k, t.g, &mut h.out);
+            }
+            h.out.len() as i64
+        });
+        h.worker = Some(worker);
+        r.unwrap_or_else(|e| std::panic::resume_unwind(e))
     })
 }
 

@@ -3,6 +3,7 @@
 //! Every generator is a number; two generators are equal iff their numbers are.
 //! Payloads are sequences of u32 in chunks which never move.
 
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 
 /// A table filled with `T::default()`.  Large ones ask for huge pages: nearly
@@ -33,29 +34,39 @@ const CHUNK: usize = 1 << CHUNK_BITS;
 /// Append-only storage whose slices stay valid as long as the arena lives.
 pub struct Arena<T: Copy + Default> {
     chunks: Vec<ManuallyDrop<Box<[T]>>>,
+    /// the chunks in use, the last one up to pos
+    used: usize,
     pos: usize,
 }
 
 impl<T: Copy + Default> Arena<T> {
     pub fn new() -> Self {
-        Arena { chunks: Vec::new(), pos: CHUNK }
+        Arena { chunks: Vec::new(), used: 0, pos: CHUNK }
     }
     /// `s` must be shorter than a chunk.
     pub fn push(&mut self, s: &[T]) -> u32 {
         assert!(s.len() <= CHUNK);
         if self.pos + s.len() > CHUNK {
-            assert!(self.chunks.len() < 1 << (32 - CHUNK_BITS), "arena full");
-            self.chunks.push(ManuallyDrop::new(table(CHUNK).into_boxed_slice()));
+            assert!(self.used < 1 << (32 - CHUNK_BITS), "arena full");
+            if self.used == self.chunks.len() {
+                self.chunks.push(ManuallyDrop::new(table(CHUNK).into_boxed_slice()));
+            }
+            self.used += 1;
             self.pos = 0;
         }
-        let c = self.chunks.len() - 1;
+        let c = self.used - 1;
         self.chunks[c][self.pos..self.pos + s.len()].copy_from_slice(s);
         let r = (c as u32) << CHUNK_BITS | self.pos as u32;
         self.pos += s.len();
         r
     }
-    /// The 'static lifetime means "until the arena is dropped": chunks are
-    /// neither moved nor modified after being written.
+    /// Forgets the contents and keeps the memory.
+    pub fn reset(&mut self) {
+        self.used = 0;
+        self.pos = CHUNK;
+    }
+    /// The 'static lifetime means "until the arena is dropped or reset": chunks
+    /// are neither moved nor modified after being written.
     #[inline(always)]
     pub fn get(&self, at: u32, len: usize) -> &'static [T] {
         let c = &self.chunks[(at >> CHUNK_BITS) as usize];
@@ -95,7 +106,13 @@ fn hash(kind: u32, w: &[u32]) -> u32 {
     h as u32
 }
 
+/// The numbers of the simplices of the leaves start here.  They are given in the
+/// order of creation and are the same in a store and in its workspaces.
+pub const BASES: u32 = 1 << 31;
+
 pub struct Gens {
+    bases: Vec<Box<[u32; 3]>>,
+    base_index: HashMap<[u32; 3], u32>,
     data: Arena<u32>,
     at: Vec<u32>,
     hashes: Vec<u32>,
@@ -104,7 +121,7 @@ pub struct Gens {
 
 impl Gens {
     pub fn new() -> Self {
-        Gens { data: Arena::new(), at: Vec::new(), hashes: Vec::new(), index: vec![0; 1024] }
+        Gens { bases: Vec::new(), base_index: HashMap::new(), data: Arena::new(), at: Vec::new(), hashes: Vec::new(), index: vec![0; 1024] }
     }
     pub fn len(&self) -> usize {
         self.at.len()
@@ -114,6 +131,10 @@ impl Gens {
     }
     #[inline(always)]
     pub fn words(&self, g: Gen) -> (u32, &'static [u32]) {
+        if g >= BASES {
+            let w: &[u32; 3] = &self.bases[(g - BASES) as usize];
+            return (BASE, unsafe { std::slice::from_raw_parts(w.as_ptr(), 3) });
+        }
         let at = self.at[g as usize];
         let h = self.data.get(at, 1)[0];
         (h & 7, &self.data.get(at, 1 + (h >> 3) as usize)[1..])
@@ -124,7 +145,49 @@ impl Gens {
         assert!(k == kind, "generator of kind {k} where kind {kind} is expected");
         w
     }
+    /// Only for a simplex of a leaf.
+    pub fn base(&mut self, w: [u32; 3]) -> Gen {
+        *self.base_index.entry(w).or_insert_with(|| {
+            self.bases.push(Box::new(w));
+            BASES + self.bases.len() as u32 - 1
+        })
+    }
+    /// Adds the simplices of the leaves that `model` has got in the meantime.
+    #[inline(always)]
+    pub fn update_bases(&mut self, model: &Gens) {
+        if self.bases.len() < model.bases.len() {
+            for b in &model.bases[self.bases.len()..] {
+                self.base(**b);
+            }
+        }
+        assert!(self.bases.len() == model.bases.len(), "a workspace has its own simplices");
+    }
+    /// Forgets everything but the simplices of the leaves, which become those of
+    /// `model`; keeps the memory.
+    pub fn reset(&mut self, model: &Gens) {
+        self.update_bases(model);
+        self.data.reset();
+        self.at.clear();
+        self.hashes.clear();
+        self.index.fill(0);
+    }
+    /// The generator `g` of `from`, in this store.
+    pub fn copy(&mut self, from: &Gens, g: Gen) -> Gen {
+        if g >= BASES {
+            return g;
+        }
+        let (kind, w) = from.words(g);
+        let mut buf = [0u32; 64];
+        let mut long = Vec::new();
+        let v = if w.len() <= 64 { &mut buf[..w.len()] } else { long.resize(w.len(), 0); &mut long[..] };
+        v.copy_from_slice(w);
+        for x in v.iter_mut().skip(1).step_by(2) {
+            *x = self.copy(from, *x); // the generators are the words of odd index
+        }
+        self.intern(kind, v)
+    }
     pub fn intern(&mut self, kind: u32, w: &[u32]) -> Gen {
+        debug_assert!(kind != BASE);
         let h = hash(kind, w);
         let mask = self.index.len() - 1;
         let mut i = h as usize & mask;
@@ -139,7 +202,7 @@ impl Gens {
             i = (i + 1) & mask;
         }
         let g = self.at.len() as u32;
-        assert!(g < u32::MAX - 1, "too many generators");
+        assert!(g < BASES, "too many generators");
         let mut buf = [0u32; 64];
         let at = if w.len() < 64 {
             buf[0] = kind | (w.len() as u32) << 3;
@@ -241,6 +304,12 @@ impl Cache {
     pub fn len(&self) -> usize {
         self.count
     }
+    pub fn reset(&mut self) {
+        if self.count > 0 {
+            self.slots.fill(Slot::default());
+            self.count = 0;
+        }
+    }
     pub fn bytes(&self) -> usize {
         self.slots.len() * std::mem::size_of::<Slot>()
     }
@@ -307,6 +376,10 @@ pub struct Results {
 impl Results {
     pub fn new() -> Self {
         Results { arena: Arena::new(), long: Vec::new() }
+    }
+    pub fn reset(&mut self) {
+        self.arena.reset();
+        self.long.clear();
     }
     fn put(&mut self, v: &[Term]) -> u32 {
         if v.len() < 1 << 16 {

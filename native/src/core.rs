@@ -4,6 +4,9 @@
 
 use crate::dgop::*;
 use crate::store::*;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Arc;
 
 pub type Sp = usize;
 pub type Mr = usize;
@@ -16,9 +19,10 @@ pub enum Space {
     Crts(Sp, Sp),
     /// TWISTED-CRTS-PRDC: base, loop space of the base
     Twisted(Sp, Sp),
+    Tower(crate::towers::TSpace),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Op {
     Zero,
     Idnt,
@@ -50,17 +54,67 @@ pub enum Op {
     LsLeftH,
     LsRightF,
     LsRightG(Gen),
+    // The next ones are not morphisms of Kenzo, but the result of the
+    // simplifications made by `Core::composition` and `Core::sigma_node`.
+    /// The reduced coproduct of the space, as a word of two letters
+    Split(Sp),
+    /// Aw, then the projection of x * y on y if the degree of x is 0
+    AwProj,
+    /// f: LsLeftF o (1 * f') where f is f' followed by that projection
+    LsProj(Mr),
+    /// f: LsLeftH o (1 * f'), for the same f; whether the degree of f is odd
+    LsHProj(Mr, bool),
+    /// the sum of the (- f)^i
+    Geometric(Mr),
+    /// h, p, start: the sum of the (- p h)^i o start
+    SigmaLeft(Mr, Mr, Mr),
+    /// f, q: CobarHrznDffr o CobarMrph(f) where q is the reduced coproduct of f
+    CobarHrznMrph(Mr, Mr),
+    Tower(crate::towers::TOp),
 }
 
 pub struct Node {
     op: Op,
     store: bool,
+    /// Whether the generators of the source and of the target are those of a
+    /// cartesian product; None if it is not known.
+    source: Option<bool>,
+    target: Option<bool>,
+    /// A morphism between other complexes, which goes through a cartesian
+    /// product: see `Core::region`.
+    region: bool,
+    /// Whether the computation of this morphism needs a region.
+    deep: bool,
+}
+
+#[derive(Default)]
+pub struct Graph {
+    pub(crate) spaces: Vec<Space>,
+    nodes: Vec<Node>,
+    /// Whether something of towers.rs is used: its generators are not known in
+    /// the workspaces, so that there are no regions and one thread only.
+    towers: bool,
 }
 
 pub struct Core {
+    /// the known faces in the spaces of towers.rs
+    pub(crate) faces: crate::towers::Table<u64, Absm>,
+    /// the known values of the twisting operators and of the cohomology classes
+    pub(crate) twists: crate::towers::Table<u64, Absm>,
+    pub(crate) classes: crate::towers::Table<u64, i64>,
     pub gens: Gens,
-    pub spaces: Vec<Space>,
-    nodes: Vec<Node>,
+    pub(crate) gr: Arc<Graph>,
+    /// The workspaces for the regions; none inside a workspace.
+    works: Vec<Core>,
+    /// The results of a workspace used by a thread
+    export: Gens,
+    is_work: bool,
+    /// The number of threads, and whether the regions needed by the current
+    /// computation are already done.
+    pub threads: usize,
+    ready: bool,
+    /// (LsLeftF o m, m)
+    projections: Vec<(Mr, Mr)>,
     caches: Vec<Cache>,
     results: Results,
     vecs: Vec<Vec<Term>>,
@@ -73,6 +127,9 @@ pub struct Core {
 fn sign(n: u32) -> i32 {
     if n & 1 == 0 { 1 } else { -1 }
 }
+
+/// Number of generators of a workspace which is still in the processor caches.
+const SMALL: usize = 5000;
 
 const EXPN_SHIFT: u32 = 22;
 const DGOP_MASK: u32 = (1 << EXPN_SHIFT) - 1;
@@ -127,20 +184,429 @@ impl Core {
         let null_loop = gens.intern(LOOP, &[]);
         let null_allp = gens.intern(ALLP, &[]);
         Core {
+            faces: Default::default(), twists: Default::default(), classes: Default::default(),
             gens, null_loop, null_allp,
-            spaces: Vec::new(), nodes: Vec::new(), caches: Vec::new(),
+            gr: Arc::new(Graph::default()), works: Vec::new(), export: Gens::new(), is_work: false,
+            threads: 1, ready: false, projections: Vec::new(),
+            caches: Vec::new(),
             results: Results::new(), vecs: Vec::new(), words: Vec::new(),
         }
     }
 
+    fn graph(&mut self) -> &mut Graph {
+        self.works.clear(); // they share it
+        Arc::get_mut(&mut self.gr).expect("the graph is in use")
+    }
+
+    fn with_towers(&mut self) {
+        assert!(!self.gr.nodes.iter().any(|n| n.deep), "towers and loop spaces together");
+        self.graph().towers = true;
+    }
+
+    pub fn add_space(&mut self, s: Space) -> Sp {
+        if let Space::Tower(_) = s {
+            self.with_towers();
+        }
+        let g = self.graph();
+        g.spaces.push(s);
+        g.spaces.len() - 1
+    }
+
     pub fn add_node(&mut self, op: Op, store: bool) -> Mr {
-        self.nodes.push(Node { op, store });
+        match op {
+            Op::Tower(_) => {
+                self.with_towers();
+                self.push_node(op, store)
+            }
+            Op::Contraction(_, g) if (2..BASES).contains(&g) => {
+                panic!("this base point has another number in the workspaces")
+            }
+            Op::Cmps(f, h) => self.composition(f, h, store),
+            Op::Sigma(h, p) => self.sigma_node(h, p, store),
+            _ => self.push_node(op, store),
+        }
+    }
+
+    /// f o h.  The loops coming from the twisted product are very numerous:
+    /// whenever only their projection or their coproduct is needed, it is
+    /// computed inside the regions.
+    fn composition(&mut self, f: Mr, h: Mr, store: bool) -> Mr {
+        let op = |m: Mr| self.gr.nodes[m].op.clone();
+        if let Op::LsLeftF = op(f) {
+            return self.project(h, None, store);
+        }
+        // p o (sum of the (- h p)^i) o Cobar(f) = (sum of the (- p h)^i) o (p o Cobar(f))
+        if let (Op::CobarHrznDffr(cprd), Op::Cmps(sigma, mrph)) = (op(f), op(h)) {
+            if let (Op::Diagonal(sp), Op::Sigma(h2, p), Op::CobarMrph(g)) =
+                (op(cprd), op(sigma), op(mrph))
+            {
+                if p == f {
+                    let split = self.push_node(Op::Split(sp), false);
+                    let q = self.split(split, g);
+                    let start = self.push_node(Op::CobarHrznMrph(g, q), false);
+                    return self.push_node(Op::SigmaLeft(h2, p, start), store);
+                }
+            }
+        }
+        self.push_node(Op::Cmps(f, h), store)
+    }
+
+    /// Split o m
+    fn split(&mut self, split: Mr, m: Mr) -> Mr {
+        let found = self.projections.iter().find(|x| x.0 == m).map(|x| x.1);
+        match (found, &self.gr.nodes[m].op) {
+            (Some(x), _) => self.project(x, Some(split), true),
+            (None, &Op::Cmps(f, h)) => {
+                let f = self.split(split, f);
+                self.push_node(Op::Cmps(f, h), true)
+            }
+            _ => self.push_node(Op::Cmps(split, m), true),
+        }
+    }
+
+    /// LsLeftF o m, followed by `then`.
+    fn project(&mut self, m: Mr, then: Option<Mr>, store: bool) -> Mr {
+        let r = match self.gr.nodes[m].op.clone() {
+            Op::Zero => self.push_node(Op::Zero, false),
+            Op::Sum(l) => {
+                let l = l.into_iter().map(|(s, f)| (s, self.project(f, then, false))).collect();
+                self.push_node(Op::Sum(l), store)
+            }
+            Op::Cmps(f, h) => {
+                let f = self.project(f, then, false);
+                self.push_node(Op::Cmps(f, h), store)
+            }
+            Op::Tnsr(a, b, _) if matches!(self.gr.nodes[a].op, Op::Idnt) => match self.project_region(b, then) {
+                Some(f) => self.push_node(Op::LsProj(f), false),
+                None => self.project_end(m, then, store),
+            },
+            _ => self.project_end(m, then, store),
+        };
+        if then.is_none() {
+            self.projections.push((r, m));
+        }
+        r
+    }
+
+    fn project_end(&mut self, m: Mr, then: Option<Mr>, store: bool) -> Mr {
+        let mut f = self.push_node(Op::LsLeftF, false);
+        if let Some(x) = then {
+            f = self.push_node(Op::Cmps(x, f), false);
+        }
+        if let Op::Idnt = self.gr.nodes[m].op {
+            return f;
+        }
+        self.push_node(Op::Cmps(f, m), store)
+    }
+
+    /// For m = Aw o h: the terms of m whose first factor has the degree 0.
+    fn project_region(&mut self, m: Mr, then: Option<Mr>) -> Option<Mr> {
+        let Op::Cmps(f, h) = self.gr.nodes[m].op else { return None };
+        if !self.gr.nodes[m].region || !matches!(self.gr.nodes[f].op, Op::Aw(..)) {
+            return None;
+        }
+        let mut f = self.push_node(Op::AwProj, false);
+        if let Some(x) = then {
+            f = self.push_node(Op::Cmps(x, f), false);
+        }
+        Some(self.push_node(Op::Cmps(f, h), true))
+    }
+
+    fn sigma_node(&mut self, h: Mr, p: Mr, store: bool) -> Mr {
+        if let (Op::LsLeftH, &Op::Tnsr(a, b, odd)) = (&self.gr.nodes[h].op, &self.gr.nodes[p].op) {
+            if let Op::Idnt = self.gr.nodes[a].op {
+                if let Some(f) = self.project_region(b, None) {
+                    let f = self.push_node(Op::LsHProj(f, odd), false);
+                    return self.push_node(Op::Geometric(f), store);
+                }
+            }
+        }
+        self.push_node(Op::Sigma(h, p), store)
+    }
+
+    fn push_node(&mut self, op: Op, store: bool) -> Mr {
+        let n = self.gr.nodes.len();
+        let g = self.graph();
+        let product = |sp: Sp| Some(matches!(g.spaces[sp], Space::Crts(..) | Space::Twisted(..)));
+        let (source, target) = match op {
+            Op::Zero | Op::Idnt => (None, None),
+            Op::Bndr(sp) => (product(sp), product(sp)),
+            Op::Aw(..) | Op::AwProj => (Some(true), Some(false)),
+            Op::Eml => (Some(false), Some(true)),
+            Op::EzHmtp(_) | Op::DtauD(..) | Op::Contraction(..) => (Some(true), Some(true)),
+            Op::Sigma(h, p) => {
+                let x = g.nodes[h].source.or(g.nodes[p].source);
+                (x, x)
+            }
+            Op::Cmps(f, h) => {
+                let (f, h) = (&g.nodes[f], &g.nodes[h]);
+                (h.source.or(h.target).or(f.source), f.target.or(f.source).or(h.target))
+            }
+            Op::Sum(ref l) => (
+                l.iter().find_map(|&(_, f)| g.nodes[f].source),
+                l.iter().find_map(|&(_, f)| g.nodes[f].target),
+            ),
+            _ => (Some(false), Some(false)),
+        };
+        let region = !g.towers && match op {
+            Op::Cmps(f, h) if source == Some(false) && target == Some(false) =>
+                g.nodes[h].target == Some(true) || g.nodes[f].source == Some(true),
+            _ => false,
+        };
+        let deep = region || match op {
+            Op::Sum(ref l) => l.iter().any(|&(_, f)| g.nodes[f].deep),
+            Op::Cmps(f, h) | Op::Sigma(f, h) | Op::Tnsr(f, h, _) | Op::TnsrDffr(f, h)
+            | Op::CobarHmtp(f, h) => g.nodes[f].deep || g.nodes[h].deep,
+            Op::CobarHrznMrph(f, h) | Op::SigmaLeft(f, _, h) => g.nodes[f].deep || g.nodes[h].deep,
+            Op::CobarMrph(f) | Op::CobarVrtcDffr(f) | Op::LsProj(f) | Op::LsHProj(f, _)
+            | Op::Geometric(f) => g.nodes[f].deep,
+            _ => false,
+        };
+        // cheap, or applied to large combinations without repetitions
+        let light = matches!(op, Op::DtauD(..) | Op::Sigma(..) | Op::Geometric(_) | Op::CobarHrznDffr(_));
+        let store = region || store && !light;
+        g.nodes.push(Node { op, store, source, target, region, deep });
         self.caches.push(Cache::new());
-        self.nodes.len() - 1
+        n
+    }
+
+    fn workspace(&self) -> Core {
+        let mut c = Core::new();
+        c.is_work = true;
+        c.gr = self.gr.clone();
+        c.caches = self.gr.nodes.iter().map(|_| Cache::new()).collect();
+        c.reset(&self.gens);
+        c
+    }
+
+    fn reset(&mut self, model: &Gens) {
+        self.gens.reset(model);
+        self.gens.intern(LOOP, &[]);
+        self.gens.intern(ALLP, &[]);
+        self.caches.iter_mut().for_each(|c| c.reset());
+        self.results.reset();
+    }
+
+    /// The computations inside a cartesian product need many generators, of no
+    /// use afterwards: they are done in a workspace, emptied when it is too
+    /// large for the caches of the processor.
+    fn region(&mut self, m: Mr, deg: u32, g: Gen, out: &mut Vec<Term>) {
+        let mut w = self.works.pop().unwrap_or_else(|| self.workspace());
+        if w.gens.len() > SMALL {
+            w.reset(&self.gens);
+        }
+        w.gens.update_bases(&self.gens);
+        let x = w.gens.copy(&self.gens, g);
+        let mut v = w.take();
+        w.compute(m, deg, x, 1, &mut v);
+        normalize(&mut v);
+        out.extend(v.iter().map(|t| Term { g: self.gens.copy(&w.gens, t.g), c: t.c }));
+        w.give(v);
+        self.works.push(w);
+    }
+
+    /// Computes the images by `m` of the generators of `v`, with several
+    /// threads, each one in its workspace.  `receive` is called in the present
+    /// thread: it gets the number in `v`, the workspace and the image there,
+    /// multiplied by the coefficient; in any order.
+    fn parallel(&mut self, m: Mr, deg: u32, v: &[Term],
+                mut receive: impl FnMut(&mut Core, usize, &Gens, &[Term])) {
+        let next = AtomicUsize::new(0);
+        let chunk = (v.len() / (32 * self.threads)).clamp(1, 256);
+        let mut works = std::mem::take(&mut self.works);
+        while works.len() < self.threads {
+            works.push(self.workspace());
+        }
+        while next.load(Relaxed) < v.len() {
+            let gens = &self.gens;
+            let results = std::thread::scope(|s| {
+                let handles: Vec<_> = works.iter_mut().take(self.threads).map(|w| {
+                    let next = &next;
+                    std::thread::Builder::new().stack_size(crate::STACK).spawn_scoped(s, move || {
+                        w.reset(gens);
+                        w.export.reset(gens);
+                        let (mut ends, mut terms) = (Vec::new(), Vec::new());
+                        while w.export.len() < 1 << 20 {
+                            let i = next.fetch_add(chunk, Relaxed);
+                            if i >= v.len() {
+                                break;
+                            }
+                            for j in i..(i + chunk).min(v.len()) {
+                                let x = w.gens.copy(gens, v[j].g);
+                                let mut r = w.take();
+                                w.compute(m, deg, x, v[j].c, &mut r);
+                                normalize(&mut r);
+                                for t in &r {
+                                    terms.push(Term { g: w.export.copy(&w.gens, t.g), c: t.c });
+                                }
+                                w.give(r);
+                                ends.push((j, terms.len()));
+                                if w.gens.len() > SMALL {
+                                    w.reset(gens);
+                                }
+                            }
+                        }
+                        (ends, terms)
+                    }).expect("cannot start a thread")
+                }).collect();
+                let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+                joined.into_iter().map(|r| r.unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                    .collect::<Vec<_>>()
+            });
+            for (w, (ends, terms)) in works.iter().zip(results) {
+                let mut start = 0;
+                for (j, end) in ends {
+                    receive(self, j, &w.export, &terms[start..end]);
+                    start = end;
+                }
+            }
+        }
+        self.works = works;
+    }
+
+    /// Does in advance, with several threads, the computations in the regions
+    /// which are needed for the images by `m` of the generators `gs`.
+    fn prepare(&mut self, m: Mr, deg: u32, mut gs: Vec<Gen>) {
+        if !self.gr.nodes[m].deep {
+            return;
+        }
+        gs.sort_unstable();
+        gs.dedup();
+        if self.gr.nodes[m].store {
+            gs.retain(|&g| self.caches[m].get(g, &self.results).is_none());
+        }
+        if gs.is_empty() {
+            return;
+        }
+        if self.gr.nodes[m].region {
+            // the work grows exponentially with the degree
+            if gs.len() >= 2 * self.threads && gs.len() << deg.min(20) >= 1 << 14 {
+                let v: Vec<Term> = gs.iter().map(|&g| Term { g, c: 1 }).collect();
+                self.parallel(m, deg, &v, |k, j, w, r| {
+                    let mut x: Vec<Term> =
+                        r.iter().map(|t| Term { g: k.gens.copy(w, t.g), c: t.c }).collect();
+                    normalize(&mut x);
+                    k.caches[m].put(v[j].g, &x, &mut k.results);
+                });
+            }
+            return;
+        }
+        // the generators of the factors
+        let mut parts: [BTreeMap<u32, Vec<Gen>>; 2] = Default::default();
+        let mut add = |i: usize, d: u32, g: Gen| parts[i].entry(d).or_default().push(g);
+        let (a, b) = match self.gr.nodes[m].op {
+            Op::Sum(ref l) => {
+                for (_, f) in l.clone() {
+                    self.prepare(f, deg, gs.clone());
+                }
+                return;
+            }
+            Op::Cmps(f, h) => {
+                self.prepare(h, deg, gs.clone());
+                if self.gr.nodes[f].deep {
+                    let x = self.support(h, deg, &gs);
+                    self.prepare(f, self.target_degree(h, deg), x);
+                }
+                return;
+            }
+            Op::Sigma(h, p) => {
+                while !gs.is_empty() {
+                    self.prepare(p, deg, gs.clone());
+                    let x = self.support(p, deg, &gs);
+                    self.prepare(h, deg - 1, x.clone());
+                    gs = self.support(h, deg - 1, &x);
+                }
+                return;
+            }
+            Op::Geometric(f) => {
+                while !gs.is_empty() {
+                    self.prepare(f, deg, gs.clone());
+                    gs = self.support(f, deg, &gs);
+                }
+                return;
+            }
+            Op::SigmaLeft(h, p, start) => {
+                self.prepare(start, deg, gs.clone());
+                gs = self.support(start, deg, &gs);
+                while !gs.is_empty() {
+                    self.prepare(h, deg - 1, gs.clone());
+                    let x = self.support(h, deg - 1, &gs);
+                    gs = self.support(p, deg, &x);
+                }
+                return;
+            }
+            Op::LsProj(f) | Op::LsHProj(f, _) => {
+                let zero = matches!(self.gr.nodes[m].op, Op::LsProj(_));
+                for &g in &gs {
+                    let w = self.gens.get(TNPR, g);
+                    if (w[0] == 0) == zero {
+                        add(0, w[2], w[3]);
+                    }
+                }
+                (f, f)
+            }
+            Op::CobarHrznMrph(f, q) => {
+                for &g in &gs {
+                    let l = self.gens.get(ALLP, g);
+                    for p in l.chunks_exact(2) {
+                        add(1, p[0] + 1, p[1]);
+                        if l.len() > 2 {
+                            add(0, p[0] + 1, p[1]);
+                        }
+                    }
+                }
+                (f, q)
+            }
+            Op::Tnsr(a, b, _) | Op::TnsrDffr(a, b) => {
+                for &g in &gs {
+                    let w = self.gens.get(TNPR, g);
+                    add(0, w[0], w[1]);
+                    add(1, w[2], w[3]);
+                }
+                (a, b)
+            }
+            Op::CobarMrph(a) | Op::CobarVrtcDffr(a) => {
+                for &g in &gs {
+                    self.gens.get(ALLP, g).chunks_exact(2).for_each(|p| add(0, p[0] + 1, p[1]));
+                }
+                (a, a)
+            }
+            Op::CobarHmtp(a, b) => {
+                for &g in &gs {
+                    let l = self.gens.get(ALLP, g);
+                    for (i, p) in l.chunks_exact(2).enumerate() {
+                        add(0, p[0] + 1, p[1]);
+                        if i > 0 {
+                            add(1, p[0] + 1, p[1]);
+                        }
+                    }
+                }
+                (a, b)
+            }
+            _ => return,
+        };
+        for (f, part) in [a, b].into_iter().zip(parts) {
+            for (d, l) in part {
+                self.prepare(f, d, l);
+            }
+        }
+    }
+
+    /// The generators of the images by `m`.
+    fn support(&mut self, m: Mr, deg: u32, gs: &[Gen]) -> Vec<Gen> {
+        let mut r = Vec::new();
+        for &g in gs {
+            let v = self.image(m, deg, g, 1);
+            r.extend(v.iter().map(|t| t.g));
+            self.give(v);
+        }
+        r.sort_unstable();
+        r.dedup();
+        r
     }
 
     pub fn node_count(&self) -> usize {
-        self.nodes.len()
+        self.gr.nodes.len()
     }
 
     /// results, generators, bytes
@@ -155,16 +621,17 @@ impl Core {
 
     /// results stored for each node
     pub fn per_node(&self) -> String {
-        self.nodes.iter().zip(&self.caches).enumerate()
+        self.gr.nodes.iter().zip(&self.caches).enumerate()
             .filter(|(_, (_, c))| c.len() > 0)
-            .map(|(i, (n, c))| format!("{i} {:?} {}\n", n.op, c.len())).collect()
+            .map(|(i, (n, c))| format!("{i} {:?}{} {}\n", n.op, if n.region { " region" } else { "" }, c.len()))
+.collect()
     }
 
     // ---------------------------------------------------------------- faces
 
     /// A-FACE4
     #[inline]
-    fn aface(&mut self, sp: Sp, i: u32, dmns: u32, (d, g): Absm) -> Absm {
+    pub(crate) fn aface(&mut self, sp: Sp, i: u32, dmns: u32, (d, g): Absm) -> Absm {
         match face(i, d) {
             (d2, None) => (d2, g),
             (d2, Some(i2)) => {
@@ -175,7 +642,7 @@ impl Core {
     }
 
     pub fn face(&mut self, sp: Sp, i: u32, dmns: u32, g: Gen) -> Absm {
-        match self.spaces[sp] {
+        match self.gr.spaces[sp] {
             Space::Leaf { ref faces, .. } => {
                 let w = self.gens.get(BASE, g);
                 faces[w[1] as usize][w[2] as usize][i as usize]
@@ -187,6 +654,7 @@ impl Core {
                 let f2 = self.aface(b, i, dmns, (w[2], w[3]));
                 self.crpr(f1, f2)
             }
+            Space::Tower(_) => self.tower_face(sp, i, dmns, g),
             Space::Twisted(base, lp) => {
                 let w = self.gens.get(CRPR, g);
                 let x = (w[0], w[1]);
@@ -202,7 +670,7 @@ impl Core {
 
     /// 2ABSM-ACRPR
     #[inline]
-    fn crpr(&mut self, (d1, g1): Absm, (d2, g2): Absm) -> Absm {
+    pub(crate) fn crpr(&mut self, (d1, g1): Absm, (d2, g2): Absm) -> Absm {
         let (d, d1, d2) = common(d1, d2);
         (d, self.gens.intern(CRPR, &[d1, g1, d2, g2]))
     }
@@ -306,19 +774,19 @@ impl Core {
 
     // ----------------------------------------------------------- evaluation
 
-    fn take(&mut self) -> Vec<Term> {
+    pub(crate) fn take(&mut self) -> Vec<Term> {
         let mut v = self.vecs.pop().unwrap_or_default();
         v.clear();
         v
     }
-    fn give(&mut self, v: Vec<Term>) {
+    pub(crate) fn give(&mut self, v: Vec<Term>) {
         if v.capacity() < 1 << 16 && self.vecs.len() < 4096 {
             self.vecs.push(v);
         }
     }
 
     /// `c` times the image of `g`, normalized
-    fn image(&mut self, m: Mr, deg: u32, g: Gen, c: i32) -> Vec<Term> {
+    pub(crate) fn image(&mut self, m: Mr, deg: u32, g: Gen, c: i32) -> Vec<Term> {
         let mut v = self.take();
         self.gen(m, deg, g, c, &mut v);
         normalize(&mut v);
@@ -327,10 +795,36 @@ impl Core {
 
     /// Adds to `out` the image of the combination `v`, multiplied by `c`.
     pub fn cmb(&mut self, m: Mr, deg: u32, v: &[Term], c: i32, out: &mut Vec<Term>) {
-        match self.nodes[m].op {
+        if self.threads > 1 && !self.is_work && !self.gr.towers {
+            if !self.ready && self.gr.nodes[m].deep && v.len() > 1 && !self.composed(m) {
+                self.ready = true;
+                self.prepare(m, deg, v.iter().map(|t| t.g).collect());
+                self.cmb_serial(m, deg, v, c, out);
+                self.ready = false;
+                return;
+            }
+            if v.len() > 5000 && matches!(self.gr.nodes[m].op, Op::CobarHrznDffr(_)) {
+                return self.parallel(m, deg, v, |k, _, w, r| {
+                    out.extend(r.iter().map(|t| Term { g: k.gens.copy(w, t.g), c: mul_c(t.c, c) }))
+                });
+            }
+        }
+        self.cmb_serial(m, deg, v, c, out)
+    }
+
+    /// For these ones, CMB calls itself with the whole combinations.
+    fn composed(&self, m: Mr) -> bool {
+        !self.gr.nodes[m].store
+            && matches!(self.gr.nodes[m].op, Op::Cmps(..) | Op::Sum(_) | Op::Sigma(..)
+                | Op::Geometric(_) | Op::SigmaLeft(..))
+    }
+
+    /// Adds to `out` the image of the combination `v`, multiplied by `c`.
+    fn cmb_serial(&mut self, m: Mr, deg: u32, v: &[Term], c: i32, out: &mut Vec<Term>) {
+        match self.gr.nodes[m].op {
             Op::Zero => {}
             Op::Idnt => out.extend(v.iter().map(|t| Term { g: t.g, c: mul_c(t.c, c) })),
-            Op::Cmps(f, h) if !self.nodes[m].store => {
+            Op::Cmps(f, h) if !self.gr.nodes[m].store => {
                 let mut w = self.take();
                 self.cmb(h, deg, v, 1, &mut w);
                 normalize(&mut w);
@@ -340,10 +834,25 @@ impl Core {
                 }
                 self.give(w);
             }
-            Op::Sum(ref l) if !self.nodes[m].store => {
+            Op::Sum(ref l) if !self.gr.nodes[m].store => {
                 for (s, f) in l.clone() {
                     self.cmb(f, deg, v, mul_c(s, c), out);
                 }
+            }
+            Op::Geometric(f) if !self.gr.nodes[m].store => {
+                let mut w = self.take();
+                w.extend(v.iter().map(|t| Term { g: t.g, c: mul_c(t.c, c) }));
+                self.geometric(f, deg, w, out);
+            }
+            Op::SigmaLeft(h, p, start) if !self.gr.nodes[m].store => {
+                let mut w = self.take();
+                self.cmb(start, deg, v, c, &mut w);
+                self.sigma_left(h, p, deg, w, out);
+            }
+            Op::Sigma(h, p) if !self.gr.nodes[m].store => {
+                let mut w = self.take();
+                w.extend(v.iter().map(|t| Term { g: t.g, c: mul_c(t.c, c) }));
+                self.sigma(h, p, deg, w, out);
             }
             _ => {
                 let mut limit = 1 << 20;
@@ -359,8 +868,8 @@ impl Core {
     }
 
     /// Adds to `out` the image of the generator `g`, multiplied by `c`.
-    fn gen(&mut self, m: Mr, deg: u32, g: Gen, c: i32, out: &mut Vec<Term>) {
-        if !self.nodes[m].store {
+    pub(crate) fn gen(&mut self, m: Mr, deg: u32, g: Gen, c: i32, out: &mut Vec<Term>) {
+        if !self.gr.nodes[m].store {
             return self.compute(m, deg, g, c, out);
         }
         match self.caches[m].get(g, &self.results) {
@@ -370,7 +879,11 @@ impl Core {
             }
             None => {
                 let mut v = self.take();
-                self.compute(m, deg, g, 1, &mut v);
+                if self.gr.nodes[m].region && !self.is_work {
+                    self.region(m, deg, g, &mut v);
+                } else {
+                    self.compute(m, deg, g, 1, &mut v);
+                }
                 normalize(&mut v);
                 self.caches[m].put(g, &v, &mut self.results);
                 out.extend(v.iter().map(|t| Term { g: t.g, c: mul_c(t.c, c) }));
@@ -379,24 +892,79 @@ impl Core {
         }
     }
 
+    /// Adds to `out` the sum of the (- h p)^i, applied to the normalized `v`.
+    fn sigma(&mut self, h: Mr, p: Mr, deg: u32, mut v: Vec<Term>, out: &mut Vec<Term>) {
+        while !v.is_empty() {
+            out.extend_from_slice(&v);
+            let mut w = self.take();
+            self.cmb(p, deg, &v, -1, &mut w);
+            normalize(&mut w);
+            v.clear();
+            if !w.is_empty() {
+                self.cmb(h, deg - 1, &w, 1, &mut v);
+                normalize(&mut v);
+            }
+            self.give(w);
+        }
+        self.give(v);
+    }
+
+    /// Adds to `out` the sum of the (- f)^i, applied to the normalized `v`.
+    fn geometric(&mut self, f: Mr, deg: u32, mut v: Vec<Term>, out: &mut Vec<Term>) {
+        while !v.is_empty() {
+            out.extend_from_slice(&v);
+            let mut w = self.take();
+            self.cmb(f, deg, &v, -1, &mut w);
+            normalize(&mut w);
+            self.give(std::mem::replace(&mut v, w));
+        }
+        self.give(v);
+    }
+
+    /// Adds to `out` the sum of the (- p h)^i, applied to `w`, of degree deg - 1.
+    fn sigma_left(&mut self, h: Mr, p: Mr, deg: u32, mut w: Vec<Term>, out: &mut Vec<Term>) {
+        normalize(&mut w);
+        while !w.is_empty() {
+            out.extend_from_slice(&w);
+            let mut v = self.take();
+            self.cmb(h, deg - 1, &w, -1, &mut v);
+            normalize(&mut v);
+            w.clear();
+            if !v.is_empty() {
+                self.cmb(p, deg, &v, 1, &mut w);
+                normalize(&mut w);
+            }
+            self.give(v);
+        }
+        self.give(w);
+    }
+
     fn target_degree(&self, m: Mr, deg: u32) -> u32 {
         (deg as i32 + self.degree(m)) as u32
     }
 
     fn degree(&self, m: Mr) -> i32 {
-        match self.nodes[m].op {
+        match self.gr.nodes[m].op {
+            Op::Tower(ref t) => t.degree(),
             Op::Cmps(f, h) => self.degree(f) + self.degree(h),
             Op::Sum(ref l) => l.iter().map(|&(_, f)| self.degree(f)).next().unwrap_or(0),
             Op::Bndr(_) | Op::DtauD(..) | Op::TnsrDffr(..) | Op::CobarVrtcDffr(_)
             | Op::CobarHrznDffr(_) | Op::LsHatLeftPrtr(_) => -1,
             Op::EzHmtp(_) | Op::Contraction(..) | Op::CobarHmtp(..) | Op::LsLeftH => 1,
             Op::Tnsr(f, h, _) => self.degree(f) + self.degree(h),
+            Op::CobarHrznMrph(..) | Op::SigmaLeft(..) => -1,
+            Op::LsProj(f) => self.degree(f),
+            Op::LsHProj(f, _) => self.degree(f) + 1,
             _ => 0, // the degree of a zero morphism does not matter
         }
     }
 
     fn compute(&mut self, m: Mr, deg: u32, g: Gen, c: i32, out: &mut Vec<Term>) {
-        match self.nodes[m].op {
+        match self.gr.nodes[m].op {
+            Op::Tower(ref t) => {
+                let t = t.clone();
+                self.tower(m, &t, deg, g, c, out)
+            }
             Op::Zero => {}
             Op::Idnt => out.push(Term { g, c }),
             Op::Sum(ref l) => {
@@ -413,22 +981,83 @@ impl Core {
                 self.give(v);
             }
             Op::Sigma(h, p) => {
-                // the sum of the (- h p)^i
                 let mut v = self.take();
                 v.push(Term { g, c });
-                while !v.is_empty() {
-                    out.extend_from_slice(&v);
-                    let mut w = self.take();
-                    self.cmb(p, deg, &v, -1, &mut w);
-                    normalize(&mut w);
-                    v.clear();
-                    if !w.is_empty() {
-                        self.cmb(h, deg - 1, &w, 1, &mut v);
-                        normalize(&mut v);
+                self.sigma(h, p, deg, v, out);
+            }
+            Op::Geometric(f) => {
+                let mut v = self.take();
+                v.push(Term { g, c });
+                self.geometric(f, deg, v, out);
+            }
+            Op::SigmaLeft(h, p, start) => {
+                let v = self.image(start, deg, g, c);
+                self.sigma_left(h, p, deg, v, out);
+            }
+            Op::Split(sp) => {
+                let mut v = self.take_words();
+                self.reduced_diagonal(sp, deg, g, &mut v);
+                for p in v.chunks_exact(4) {
+                    let g = self.gens.intern(ALLP, p);
+                    out.push(Term { g, c });
+                }
+                self.words.push(v);
+            }
+            Op::AwProj => {
+                let w = self.gens.get(CRPR, g);
+                if w[2] == 0 {
+                    out.push(Term { g: w[3], c });
+                }
+            }
+            Op::LsProj(f) => {
+                let w = self.gens.get(TNPR, g);
+                if w[0] == 0 {
+                    self.gen(f, w[2], w[3], c, out);
+                }
+            }
+            Op::LsHProj(f, odd) => {
+                let w = self.gens.get(TNPR, g);
+                if w[0] == 0 {
+                    return;
+                }
+                let v = self.image(f, w[2], w[3], if odd { c * sign(w[0]) } else { c });
+                if !v.is_empty() {
+                    let q = self.target_degree(f, w[2]);
+                    let l = self.gens.get(ALLP, w[1]);
+                    let (l, last) = l.split_at(l.len() - 2);
+                    let a = self.gens.intern(ALLP, l);
+                    for t in &v {
+                        let b = self.gens.intern(TNPR, &[last[0] + 1, last[1], q, t.g]);
+                        let g = self.gens.intern(TNPR, &[w[0] - last[0], a, q + last[0] + 1, b]);
+                        out.push(Term { g, c: t.c });
                     }
-                    self.give(w);
                 }
                 self.give(v);
+            }
+            Op::CobarHrznMrph(f, q) => {
+                let l = self.gens.get(ALLP, g);
+                let n = l.len() / 2;
+                let letters: Vec<(u32, u32)> = l.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+                for j in 0..n {
+                    let (d, x) = letters[j];
+                    let pairs = self.image(q, d + 1, x, c * -sign((n - 1 - j) as u32));
+                    let mut images = Vec::with_capacity(n);
+                    if !pairs.is_empty() {
+                        for (i, &(d, x)) in letters.iter().enumerate() {
+                            if i != j {
+                                images.push((d, self.image(f, d + 1, x, 1)));
+                            }
+                        }
+                    }
+                    for t in &pairs {
+                        let pair = self.gens.get(ALLP, t.g);
+                        let mut w = self.take_words();
+                        self.product_with(&images, j, pair, &mut w, t.c, out);
+                        self.words.push(w);
+                    }
+                    images.into_iter().for_each(|(_, v)| self.give(v));
+                    self.give(pairs);
+                }
             }
             Op::Bndr(sp) => self.boundary(sp, deg, g, c, out),
             Op::Diagonal(sp) => self.aw(sp, sp, deg, (0, g), (0, g), c, out),
@@ -540,6 +1169,26 @@ impl Core {
                 let l = self.gens.get(ALLP, g);
                 let n = l.len() as u32 / 2;
                 let mut w = self.take_words();
+                if let Op::Diagonal(sp) = self.gr.nodes[cprd].op {
+                    // without constructing the tensor products
+                    let mut v = self.take_words();
+                    for j in 0..n as usize {
+                        let s = c * -sign(n - 1 - j as u32);
+                        v.clear();
+                        self.reduced_diagonal(sp, l[2 * j] + 1, l[2 * j + 1], &mut v);
+                        for p in v.chunks_exact(4) {
+                            w.clear();
+                            w.extend_from_slice(&l[..2 * j]);
+                            w.extend_from_slice(p);
+                            w.extend_from_slice(&l[2 * j + 2..]);
+                            let g = self.gens.intern(ALLP, &w);
+                            out.push(Term { g, c: s });
+                        }
+                    }
+                    self.words.push(v);
+                    self.words.push(w);
+                    return;
+                }
                 for j in 0..n as usize {
                     let v = self.image(cprd, l[2 * j] + 1, l[2 * j + 1], c * -sign(n - 1 - j as u32));
                     for t in &v {
@@ -651,7 +1300,7 @@ impl Core {
         if deg == 0 {
             return;
         }
-        if let Space::Leaf { ref bndr, .. } = self.spaces[sp] {
+        if let Space::Leaf { ref bndr, .. } = self.gr.spaces[sp] {
             let w = self.gens.get(BASE, g);
             for t in &bndr[w[1] as usize][w[2] as usize] {
                 out.push(Term { g: t.g, c: mul_c(t.c, c) });
@@ -682,6 +1331,29 @@ impl Core {
             }
             if k > 0 {
                 front = self.aface(a, k, k, front);
+            }
+        }
+    }
+
+    /// The terms of the coproduct with positive degrees, coded as
+    /// degree1 - 1, generator1, degree2 - 1, generator2.
+    fn reduced_diagonal(&mut self, sp: Sp, n: u32, g: Gen, out: &mut Vec<u32>) {
+        let mut back = [(0, 0); 33];
+        back[n as usize] = (0, g);
+        let mut some = false;
+        for k in (1..n).rev() {
+            back[k as usize] = self.aface(sp, 0, k + 1, back[k as usize + 1]);
+            some |= back[k as usize].0 == 0;
+        }
+        if !some {
+            return;
+        }
+        let mut front = (0, g);
+        for k in (1..n).rev() {
+            front = self.aface(sp, k + 1, k + 1, front);
+            let (d, g2) = back[(n - k) as usize];
+            if front.0 == 0 && d == 0 {
+                out.extend([k - 1, front.1, n - k - 1, g2]);
             }
         }
     }
@@ -726,6 +1398,23 @@ impl Core {
         for t in v {
             w.extend([*d, t.g]);
             self.product(rest, w, mul_c(c, t.c), out);
+            w.truncate(w.len() - 2);
+        }
+    }
+
+    /// The same, with two given letters at the place `at`
+    fn product_with(&mut self, vs: &[(u32, Vec<Term>)], at: usize, pair: &[u32],
+                    w: &mut Vec<u32>, c: i32, out: &mut Vec<Term>) {
+        if w.len() == 2 * at {
+            w.extend_from_slice(pair);
+            self.product(&vs[at..], w, c, out);
+            w.truncate(2 * at);
+            return;
+        }
+        let (d, v) = &vs[w.len() / 2];
+        for t in v {
+            w.extend([*d, t.g]);
+            self.product_with(vs, at, pair, w, mul_c(c, t.c), out);
             w.truncate(w.len() - 2);
         }
     }

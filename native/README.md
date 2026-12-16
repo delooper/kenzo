@@ -1,7 +1,8 @@
 # Native core for Kenzo 9
 
 An optional library, written in Rust without dependencies, which evaluates the
-morphisms met in the effective homology of (iterated) loop spaces. Kenzo still
+morphisms met in the effective homology of (iterated) loop spaces, of the K(Z,n)
+and K(Z/2,n), and of the Whitehead towers (homotopy groups). Kenzo still
 constructs all the spaces, reductions and equivalences in Lisp; when a boundary
 matrix is computed, `src/kenzo-9/native.lisp` follows the `orgn` slots, builds
 the same graph of morphisms here, and asks for the columns.
@@ -20,6 +21,8 @@ In the package `CAT-9`:
 * `*native-threshold*`: with `:auto`, the matrices of a chain complex are computed
   in Lisp until this number of results (1000) has been needed, and only then by
   the library, whose start would cost more than the whole of a small computation;
+* `*native-threads*`: the number of threads, `nil` (default) = half of the number
+  of logical processors, 16 at most. Only large matrices of loop spaces use them;
 * `*native-verbose*`: tell what is used, and why the library cannot be;
 * `(native-release)`: give back the memory of the library. `(cat-init)` does it.
 
@@ -27,6 +30,21 @@ Limits: coefficients of 32 bits during the evaluation of the columns and
 exponents of loops below 512; beyond, the computation goes back to Lisp, never
 to a wrong result. The results stored by the library are outside the Lisp heap:
 if they exhaust the memory of the machine, the Lisp process is killed with them.
+
+How it works:
+
+* Generators are numbered (`src/store.rs`). What is computed inside a cartesian
+  product (a "region") needs very many of them, of no use afterwards: this is
+  done in a workspace, a small separate store which is emptied regularly. Each
+  thread has its own one.
+* Only the results which are expensive to find again are stored.
+* Some compositions are replaced by equal ones, when the graph is built
+  (`Core::composition`, `Core::sigma_node`): when only a projection or the
+  coproduct of an element of a twisted product is needed, this is computed inside
+  the region, and the element itself is never built.
+* `src/towers.rs`: classifying spaces, bar construction, fibrations. Without
+  regions and with one thread; its tables of faces and of twisting operators are
+  not limited, nor counted in `kz_statistics`.
 
 Adding a constructor: a new `Op` in `src/core.rs`, its code in `src/lib.rs`, and
 a line in `NATIVE-MRPH-CODE`.
