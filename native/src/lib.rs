@@ -11,6 +11,7 @@ mod core;
 mod dgop;
 mod store;
 mod towers;
+pub mod smith;
 
 use crate::core::*;
 use crate::store::*;
@@ -224,14 +225,61 @@ pub unsafe extern "C" fn kz_free(h: *mut Handle) {
 /// `h` comes from `kz_new`.
 #[no_mangle]
 pub unsafe extern "C" fn kz_threads(h: *mut Handle, n: i64) -> i64 {
-    let n = if n > 0 {
+    let n = default_threads(n);
+    (*h).core.threads = n;
+    n as i64
+}
+
+fn default_threads(n: i64) -> usize {
+    if n > 0 {
         n as usize
     } else {
         // half of them are usually the second thread of the same core
         std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)).min(16)
-    };
-    (*h).core.threads = n;
-    n as i64
+    }
+}
+
+/// Rank and elementary divisors of an integer matrix, see smith.rs.
+/// Input: numbers of rows and of columns, then for each row its number of terms
+/// and its terms (column, value), the columns increasing, from 1.
+/// Output: the rank; the number of primes, and for each prime p, p, the number
+/// of exponents of p in the elementary divisors which are not null, and these
+/// exponents in increasing order; the number of the first pivots +-1, their
+/// rows (from 1), the same number and their columns.
+/// Returns the length of the output, -1 if the library cannot compute it, and
+/// -2 - (length needed) if `cap` is too small.
+/// # Safety
+/// `p` points to `n` integers and `out` to `cap` integers.
+#[no_mangle]
+pub unsafe extern "C" fn kz_smith(p: *const i64, n: i64, threads: i64, out: *mut i64, cap: i64) -> i64 {
+    let a = args(p, n);
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let (nrows, ncols) = (a[0] as usize, a[1] as usize);
+        let mut k = 2;
+        let mut rows = Vec::with_capacity(nrows);
+        for _ in 0..nrows {
+            let len = a[k] as usize;
+            rows.push((0..len).map(|j| (a[k + 1 + 2 * j] as u32, a[k + 2 + 2 * j])).collect::<Vec<_>>());
+            k += 1 + 2 * len;
+        }
+        smith::smith(ncols, &rows, default_threads(threads))
+    }));
+    let Ok(Ok(s)) = r else { return -1 };
+    let mut v = vec![s.rank as i64, s.primes.len() as i64];
+    for (p, e) in &s.primes {
+        v.push(*p as i64);
+        v.push(e.len() as i64);
+        v.extend(e.iter().map(|&x| x as i64));
+    }
+    v.push(s.unit_rows.len() as i64);
+    v.extend(s.unit_rows.iter().map(|&x| x as i64 + 1));
+    v.push(s.unit_cols.len() as i64);
+    v.extend(s.unit_cols.iter().map(|&x| x as i64));
+    if v.len() as i64 > cap {
+        return -2 - v.len() as i64;
+    }
+    std::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len());
+    v.len() as i64
 }
 
 /// Adds a space: 0 (a leaf, followed by its tables) | 1 base | 2 a b | 3 base loop-space.

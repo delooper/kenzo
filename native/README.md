@@ -23,6 +23,10 @@ In the package `CAT-9`:
   the library, whose start would cost more than the whole of a small computation;
 * `*native-threads*`: the number of threads, `nil` (default) = half of the number
   of logical processors, 16 at most. Only large computations use them;
+* `*native-smith-threshold*`: the boundary matrices with fewer terms (2000) are
+  reduced in Lisp, the others by the library (`src/smith.rs`);
+* `*native-smith-check*`: reduce these matrices in Lisp too, and signal an error
+  if the results differ (slow);
 * `*native-verbose*`: tell what is used, and why the library cannot be;
 * `(native-release)`: give back the memory of the library. `(cat-init)` does it.
 
@@ -30,6 +34,15 @@ Limits: coefficients of 32 bits during the evaluation of the columns and
 exponents of loops below 512; beyond, the computation goes back to Lisp, never
 to a wrong result. The results stored by the library are outside the Lisp heap:
 if they exhaust the memory of the machine, the Lisp process is killed with them.
+
+Elementary divisors (`src/smith.rs`, used by `BNDR-DIVISORS`): exact, without
+large integers. First a Gaussian elimination over Z[1/P], where P is a set of
+primes which grows when no pivot is a unit: it gives the rank, and proves that
+every elementary divisor is a product of primes of P. Then, for each prime p of
+P, the exponents of p come from an elimination over Z/p^k, k as large as possible
+below 2^62; the rank found before proves that k is large enough. Integers of 64,
+then 128 bits; beyond, or if a prime factor cannot be found by trial division,
+the matrix is reduced in Lisp.
 
 How it works:
 

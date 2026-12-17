@@ -925,10 +925,31 @@ Rank of the source-module : ~D.~2%"
     (do ((i 1 (1+ i)))
         ((> i nlig))
       (declare (type fixnum i))
-      (setf (svref rows i) (nreverse (svref rows i)))
-      (sprs-schedule sprs i))
-    (multiple-value-bind (divisors rank unit-rows unit-cols) (sprs-divisors sprs)
-      (values divisors rank unit-rows unit-cols))))
+      (setf (svref rows i) (nreverse (svref rows i))))
+    ;; by the native library if possible, see smith.rs
+    (multiple-value-bind (divisors rank unit-rows unit-cols) (native-smith rows ncol)
+      (when (and rank *native-smith-check*)
+        (let ((sprs2 (make-sprs :rows (copy-seq rows)
+                                :cols (make-array (1+ ncol) :initial-element nil)
+                                :cnts (make-array (1+ ncol) :initial-element 0))))
+          (do ((i 1 (1+ i)))
+              ((> i nlig))
+            (dolist (term (svref rows i))
+              (push i (svref (sprs-cols sprs2) (car term)))
+              (incf (svref (sprs-cnts sprs2) (car term))))
+            (sprs-schedule sprs2 i))
+          (multiple-value-bind (divisors2 rank2) (sprs-divisors sprs2)
+            (unless (and (eql rank rank2) (equal divisors divisors2))
+              (error "BNDR-DIVISORS in dimension ~D: rank ~D and divisors ~A by the ~
+                      library, ~D and ~A in Lisp." n rank divisors rank2 divisors2)))))
+      (if rank
+          (values divisors rank unit-rows unit-cols)
+        (progn
+          (do ((i 1 (1+ i)))
+              ((> i nlig))
+            (declare (type fixnum i))
+            (sprs-schedule sprs i))
+          (sprs-divisors sprs))))))
 
 (DEFUN CHCM-HOMOLOGY-NEXT (chcm n &optional rank unit-cols)
   ;; prints the homology group in dimension n.  RANK and UNIT-COLS are those of

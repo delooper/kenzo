@@ -39,6 +39,14 @@
 (DEFVAR *NATIVE-THREADS* nil)
 ;; the number of threads of the native core, NIL = according to the processor
 
+(DEFVAR *NATIVE-SMITH-THRESHOLD* 2000)
+(DECLAIM (type fixnum *native-smith-threshold*))
+;; the boundary matrices with fewer terms are reduced in Lisp, see BNDR-DIVISORS
+
+(DEFVAR *NATIVE-SMITH-CHECK* nil)
+;; T = the matrices reduced by the library are reduced in Lisp too, and an error
+;; is signalled if the results are not the same (slow)
+
 (DEFVAR *NATIVE-LIBRARY* nil)
 ;; NIL = not yet tried, :MISSING, or the pathname of the loaded library
 
@@ -610,7 +618,90 @@
         (format t "~&;; Using the native core.~%")))
     core))
 
+;;;
+;;; Elementary divisors, for BNDR-DIVISORS.
+;;;
+
+(DEFUN NATIVE-SMITH-RESULT (out nlig ncol)
+  (declare (type (simple-array (signed-byte 64) (*)) out) (type fixnum nlig ncol))
+  (let ((k 0) (powers nil)
+        (unit-rows (make-array (1+ nlig) :element-type 'bit :initial-element 0))
+        (unit-cols (make-array (1+ ncol) :element-type 'bit :initial-element 0)))
+    (declare (type fixnum k))
+    (flet ((next () (prog1 (aref out k) (incf k))))
+      (let ((rank (next)))
+        (dotimes (j (next))
+          (let* ((p (next))
+                 (exponents (loop repeat (next) collect (next))))
+            (push (cons p exponents) powers)))
+        (dotimes (j (next)) (setf (sbit unit-rows (next)) 1))
+        (dotimes (j (next)) (setf (sbit unit-cols (next)) 1))
+        ;; the exponents are increasing: the largest go to the last divisors,
+        ;; each divisor divides the next one
+        (let ((n (reduce #'max powers :key #'(lambda (pe) (length (cdr pe)))
+                         :initial-value 0)))
+          (values
+           (loop for j below n
+                 collect (let ((d 1))
+                           (dolist (pe powers d)
+                             (let ((i (- j (- n (length (cdr pe))))))
+                               (when (>= i 0)
+                                 (setf d (* d (expt (car pe) (nth i (cdr pe))))))))))
+           rank unit-rows unit-cols))))))
+
+(DEFUN NATIVE-SMITH-INTR (rows ncol)
+  (declare (type simple-vector rows) (type fixnum ncol))
+  (let ((nlig (1- (length rows))) (nterms 0))
+    (declare (type fixnum nlig nterms))
+    (do ((i 1 (1+ i)))
+        ((> i nlig))
+      (dolist (term (svref rows i))
+        (unless (typep (cdr term) '(signed-byte 62))
+          (return-from native-smith-intr nil))
+        (incf nterms)))
+    (when (< nterms *native-smith-threshold*)
+      (return-from native-smith-intr nil))
+    (let ((data (make-array (+ 2 nlig (* 2 nterms)) :element-type '(signed-byte 64)))
+          (k 2)
+          (cap (+ 16 (* 3 (+ nlig ncol)))))
+      (declare (type fixnum k cap))
+      (setf (aref data 0) nlig (aref data 1) ncol)
+      (do ((i 1 (1+ i)))
+          ((> i nlig))
+        (let ((row (svref rows i)))
+          (setf (aref data k) (length row))
+          (incf k)
+          (dolist (term row)
+            (setf (aref data k) (car term)
+                  (aref data (1+ k)) (cdr term))
+            (incf k 2))))
+      (loop
+        (let* ((out (make-array cap :element-type '(signed-byte 64)))
+               (n (sb-sys:with-pinned-objects (data out)
+                    (native-call "kz_smith" sb-alien:long
+                                 (sb-sys:system-area-pointer (sb-sys:vector-sap data))
+                                 (sb-alien:long (length data))
+                                 (sb-alien:long (or *native-threads* 0))
+                                 (sb-sys:system-area-pointer (sb-sys:vector-sap out))
+                                 (sb-alien:long cap)))))
+          (declare (type fixnum n))
+          (cond ((= n -1)
+                 (when *native-verbose*
+                   (format t "~&;; The library cannot reduce this matrix.~%"))
+                 (return nil))
+                ((< n -1) (setf cap (- -2 n)))
+                (t (return (native-smith-result out nlig ncol)))))))))
+
 ) ;; #+sbcl
+
+(DEFUN NATIVE-SMITH (rows ncol)
+  ;; ROWS: a vector, from 1, of the rows of a matrix, lists of (column . value),
+  ;; the columns increasing.  -> as SPRS-DIVISORS, or NIL if the library is not
+  ;; used.  The vector is not modified.
+  (declare (type simple-vector rows) (type fixnum ncol) (ignorable rows ncol))
+  (when (and *native* (native-available-p))
+    #+(and sbcl 64-bit)
+    (native-smith-intr rows ncol)))
 
 (DEFUN NATIVE-BNDR (chcm degr gnrt)
   ;; the boundary of a generator computed by the native core, or NIL
