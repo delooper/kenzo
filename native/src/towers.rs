@@ -16,6 +16,8 @@ pub const TAGGED: u32 = 7; //  0 (degree, generator)* for ABAR | 1, 2, 3 generat
 /// Pseudo spaces of the generators of the algebra CIRCLE and of Z-CHCM.
 pub const CIRCLE: u32 = 1_000_000;
 pub const Z_CHCM: u32 = 1_000_001;
+/// Pseudo space of the generators of the periodic complexes ZM-PERIODIC.
+pub const PERIODIC: u32 = 1_000_002;
 
 type Absm = (u32, Gen);
 
@@ -48,6 +50,9 @@ pub enum TSpace {
     Kz1,
     /// R-PROJ-SPACE, the simplicial group K-Z2-1
     Rp,
+    /// K-G-1 of a cyclic group Z/m (k-g-n.lisp): the simplices are those of
+    /// K-Z-1, with entries in 1..m-1
+    Kzm1(u32),
     /// CLASSIFYING-SPACE of a simplicial group
     Classifying(Sp),
     /// FIBRATION-TOTAL: base, fibre, twisting operator
@@ -57,8 +62,9 @@ pub enum TSpace {
 #[derive(Clone, Copy, Debug)]
 pub enum Twist {
     Hopf(i32),
-    /// Z-WHITEHEAD or Z2-WHITEHEAD (if the flag is set): degree, class
-    Whitehead(bool, u32, Mr),
+    /// Z-WHITEHEAD, Z2-WHITEHEAD or ZM-WHITEHEAD: the modulus (0 for Z),
+    /// degree, class
+    Whitehead(u32, u32, Mr),
     /// The base is the classifying space of the fibre
     Universal,
 }
@@ -83,13 +89,18 @@ pub enum TOp {
     /// m, total space, t: for the perturbation m(b * f) of a twisted Eilenberg-Zilber
     /// reduction, see `brown`; t is the twisting cochain, a Cochain
     Linear(Mr, Sp, Mr),
-    /// fibre, Z2?, n, t: the twisting cochain, on a simplex given by the values of
+    /// fibre, modulus, n, t: the twisting cochain, on a simplex given by the values of
     /// the cocycle (of degree n) as by `Core::class_simplex`; t is the same one on the
     /// products of a simplex of the classifying space by 1
-    Cochain(Sp, bool, u32, Mr),
+    Cochain(Sp, u32, u32, Mr),
     Kz1F,
     Kz1G,
     Kz1H,
+    /// ZM-PERIODIC, ZM1-RDCT-F, -G, -H (k-g-n.lisp), for Z/m
+    PeriodicDffr(u32),
+    ZmF(u32),
+    ZmG(u32),
+    ZmH(u32),
     /// block matrix between bicones: (source part, target part, sign, morphism)*,
     /// 1, 2, 3 = B, C, D, or 0 if this side is not a bicone; degree
     Blocks(Arc<Vec<(u32, u32, i32, Mr)>>, i32),
@@ -104,6 +115,10 @@ enum Status {
 
 fn sign(n: u32) -> i32 {
     if n & 1 == 0 { 1 } else { -1 }
+}
+/// x modulo the modulus of a Whitehead fibration (0 for Z)
+fn reduce(x: i64, modulus: u32) -> i64 {
+    if modulus == 0 { x } else { x.rem_euclid(modulus as i64) }
 }
 fn length(x: u32) -> u32 {
     32 - x.leading_zeros()
@@ -123,11 +138,15 @@ impl TSpace {
             4 => TSpace::Kz1,
             5 => TSpace::Rp,
             6 => TSpace::Classifying(next() as Sp),
+            8 => TSpace::Kzm1(next() as u32),
             7 => {
                 let (base, fibre) = (next() as Sp, next() as Sp);
                 let twist = match next() {
                     0 => Twist::Hopf(i32::try_from(next()).expect("coefficient overflow")),
-                    k => Twist::Whitehead(k == 2, next() as u32, next() as Mr),
+                    1 => Twist::Whitehead(0, next() as u32, next() as Mr),
+                    2 => Twist::Whitehead(2, next() as u32, next() as Mr),
+                    3 => Twist::Whitehead(next() as u32, next() as u32, next() as Mr),
+                    k => panic!("bad twist tag {k}"),
                 };
                 TSpace::Fibration(base, fibre, twist)
             }
@@ -141,8 +160,8 @@ impl TOp {
         match self {
             TOp::Class(n, _) => -(*n as i32),
             TOp::FibrationDtauD(_) | TOp::BarVrtcDffr(_) | TOp::BarHrznDffr(_) => -1,
-            TOp::CsH(..) | TOp::BarHmtp(..) | TOp::Kz1H => 1,
-            TOp::Linear(..) | TOp::Cochain(..) => -1,
+            TOp::CsH(..) | TOp::BarHmtp(..) | TOp::Kz1H | TOp::ZmH(_) => 1,
+            TOp::Linear(..) | TOp::Cochain(..) | TOp::PeriodicDffr(_) => -1,
             TOp::Blocks(_, d) => *d,
             _ => 0,
         }
@@ -167,7 +186,7 @@ impl Core {
     /// the base point of a simplicial group
     fn identity(&mut self, sp: Sp) -> Gen {
         match self.tspace(sp) {
-            TSpace::Kz1 => self.gens.intern(ZBAR, &[]),
+            TSpace::Kz1 | TSpace::Kzm1(_) => self.gens.intern(ZBAR, &[]),
             TSpace::Rp => self.gens.base([sp as u32, 0, 0]),
             TSpace::Classifying(_) => self.gens.intern(GBAR, &[]),
             TSpace::Fibration(..) => panic!("a simplicial group is expected"),
@@ -226,15 +245,17 @@ impl Core {
         let (d, d1, d2) = common(d1, d2);
         let n = dmns - d.count_ones();
         let r = match *self.tspace(sp) {
-            TSpace::Kz1 => {
-                // K-Z-1-GRML
+            TSpace::Kz1 | TSpace::Kzm1(_) => {
+                // K-Z-1-GRML, K-G-1-GRML
+                let m = if let TSpace::Kzm1(m) = *self.tspace(sp) { m as i32 } else { 0 };
                 let mut w1 = self.gens.get(ZBAR, g1).iter().map(|&x| x as i32);
                 let mut w2 = self.gens.get(ZBAR, g2).iter().map(|&x| x as i32);
                 let (mut rd, mut w) = (0, Vec::with_capacity(n as usize));
                 for i in 0..n {
                     let a = if d1 >> i & 1 == 0 { w1.next().unwrap() } else { 0 };
                     let b = if d2 >> i & 1 == 0 { w2.next().unwrap() } else { 0 };
-                    match a.checked_add(b).expect("coefficient overflow") {
+                    let x = a.checked_add(b).expect("coefficient overflow");
+                    match if m == 0 { x } else { x % m } {
                         0 => rd |= 1 << i,
                         x => w.push(x as u32),
                     }
@@ -263,7 +284,7 @@ impl Core {
     }
 
     pub fn tower_face(&mut self, sp: Sp, i: u32, dmns: u32, g: Gen) -> Absm {
-        if let TSpace::Kz1 | TSpace::Rp = self.tspace(sp) {
+        if let TSpace::Kz1 | TSpace::Kzm1(_) | TSpace::Rp = self.tspace(sp) {
             return self.new_face(sp, i, dmns, g);
         }
         let key = (sp as u64) << 37 | (i as u64) << 32 | g as u64;
@@ -277,8 +298,9 @@ impl Core {
 
     fn new_face(&mut self, sp: Sp, i: u32, dmns: u32, g: Gen) -> Absm {
         match *self.tspace(sp) {
-            TSpace::Kz1 => {
-                // K-Z-1-FACE
+            TSpace::Kz1 | TSpace::Kzm1(_) => {
+                // K-Z-1-FACE, K-G-1-FACE
+                let m = if let TSpace::Kzm1(m) = *self.tspace(sp) { m as i32 } else { 0 };
                 let w = self.gens.get(ZBAR, g);
                 let n = w.len();
                 if i == 0 {
@@ -288,6 +310,7 @@ impl Core {
                 } else {
                     let i = i as usize;
                     let k = (w[i - 1] as i32).checked_add(w[i] as i32).expect("coefficient overflow");
+                    let k = if m == 0 { k } else { k % m };
                     let mut v = w[..i - 1].to_vec();
                     if k != 0 {
                         v.push(k as u32);
@@ -365,10 +388,10 @@ impl Core {
             Twist::Hopf(0) => (1, self.identity(fibre)),
             Twist::Hopf(k) => (0, self.gens.intern(ZBAR, &[k as u32])),
             Twist::Whitehead(_, k, _) if n < k => (mask(n - 1), self.identity(fibre)),
-            Twist::Whitehead(z2, k, class) => {
+            Twist::Whitehead(modulus, k, class) => {
                 let c = self.cocycle(sp, base, k, n, g, class);
                 let groups = self.groups(fibre);
-                self.cocycle_head(&groups, z2, k, n, c)
+                self.cocycle_head(&groups, modulus, k, n, c)
             }
         };
         self.twists.insert(key, t);
@@ -418,6 +441,7 @@ impl Core {
                 TSpace::Rp => self.gens.base([groups[0] as u32, 1, 0]),
                 _ => self.gens.intern(ZBAR, &[value as u32]),
             };
+            // (for Kzm1 the value is already reduced, and not 0)
         }
         let mut l = vec![(0, self.fundamental(groups, dmns - 1, value))];
         let idnt = self.identity(groups[dmns as usize - 2]);
@@ -425,18 +449,16 @@ impl Core {
         self.gbar(&l)
     }
 
-    /// Z-COCYCLE-GBAR, Z2-COCYCLE-GBAR
-    fn cocycle_gbar(&mut self, groups: &[Sp], z2: bool, n: u32, dmns: u32, mut c: Vec<(u32, i64)>) -> Absm {
-        if z2 {
-            c.iter_mut().for_each(|x| x.1 &= 1);
-        }
+    /// Z-COCYCLE-GBAR, Z2-COCYCLE-GBAR, ZM-COCYCLE-GBAR
+    fn cocycle_gbar(&mut self, groups: &[Sp], modulus: u32, n: u32, dmns: u32, mut c: Vec<(u32, i64)>) -> Absm {
+        c.iter_mut().for_each(|x| x.1 = reduce(x.1, modulus));
         let value = |x: i64| i32::try_from(x).expect("coefficient overflow");
         if n == 1 {
             let (mut d, mut w) = (0, Vec::new());
             for (i, &(_, x)) in c.iter().rev().enumerate() {
                 if x == 0 { d |= 1 << i } else { w.push(value(x) as u32) }
             }
-            return if z2 {
+            return if let TSpace::Rp = self.tspace(groups[0]) {
                 (d, self.gens.base([groups[0] as u32, w.len() as u32, 0]))
             } else {
                 (d, self.gens.intern(ZBAR, &w))
@@ -448,29 +470,27 @@ impl Core {
                 x => (0, self.fundamental(groups, dmns, x)),
             };
         }
-        let (c1, c2) = split(c, z2);
-        let head = self.cocycle_gbar(groups, z2, n - 1, dmns - 1, c2);
-        let tail = self.cocycle_gbar(groups, z2, n, dmns - 1, c1);
+        let (c1, c2) = split(c, modulus);
+        let head = self.cocycle_gbar(groups, modulus, n - 1, dmns - 1, c2);
+        let tail = self.cocycle_gbar(groups, modulus, n, dmns - 1, c1);
         let idnt = self.identity(groups[n as usize - 2]);
         let mut l = vec![head];
         l.extend(self.unnormalize_gbar(tail, idnt));
         self.normalize_gbar(&l)
     }
 
-    /// Z-COCYCLE-GBAR-HEAD, Z2-COCYCLE-GBAR-HEAD
-    fn cocycle_head(&mut self, groups: &[Sp], z2: bool, n: u32, dmns: u32, mut c: Vec<(u32, i64)>) -> Absm {
+    /// Z-COCYCLE-GBAR-HEAD, Z2-COCYCLE-GBAR-HEAD, ZM-COCYCLE-GBAR-HEAD
+    fn cocycle_head(&mut self, groups: &[Sp], modulus: u32, n: u32, dmns: u32, mut c: Vec<(u32, i64)>) -> Absm {
         assert!(n > 1);
-        if z2 {
-            c.iter_mut().for_each(|x| x.1 &= 1);
-        }
+        c.iter_mut().for_each(|x| x.1 = reduce(x.1, modulus));
         if n == dmns {
             return match i32::try_from(c[0].1).expect("coefficient overflow") {
                 0 => (mask(dmns - 1), self.identity(groups[n as usize - 2])),
                 x => (0, self.fundamental(groups, dmns - 1, x)),
             };
         }
-        let (_, c2) = split(c, z2);
-        self.cocycle_gbar(groups, z2, n - 1, dmns - 1, c2)
+        let (_, c2) = split(c, modulus);
+        self.cocycle_gbar(groups, modulus, n - 1, dmns - 1, c2)
     }
 
     // -------------------------------------------------------- vector fields
@@ -750,11 +770,11 @@ impl Core {
                 }
                 self.give(v);
             }
-            TOp::Cochain(fibre, z2, k, f) => {
+            TOp::Cochain(fibre, modulus, k, f) => {
                 let w = self.gens.get(ZBAR, g);
-                let (sgn, c) = (c, first_cocycle(w, k, deg, z2));
+                let (sgn, c) = (c, first_cocycle(w, k, deg, modulus));
                 let groups = self.groups(fibre);
-                let (d, y) = self.cocycle_gbar(&groups, z2, k, deg, c);
+                let (d, y) = self.cocycle_gbar(&groups, modulus, k, deg, c);
                 if d == 0 {
                     let one = self.identity(fibre);
                     let x = self.gens.intern(TNPR, &[deg, y, 0, one]);
@@ -800,6 +820,31 @@ impl Core {
                     v[1] = i as u32;
                     let g = self.gens.intern(ZBAR, &v);
                     out.push(Term { g, c: s });
+                }
+            }
+            TOp::PeriodicDffr(m) => {
+                if deg > 0 && deg % 2 == 0 {
+                    let g = self.gens.base([PERIODIC, deg - 1, 0]);
+                    out.push(Term { g, c: mul_c(c, m as i32) });
+                }
+            }
+            TOp::ZmF(m) => {
+                let x = zm_f_value(m, self.gens.get(ZBAR, g));
+                if x != 0 {
+                    let g = self.gens.base([PERIODIC, deg, 0]);
+                    out.push(Term { g, c: mul_c(c, x as i32) });
+                }
+            }
+            TOp::ZmG(m) => {
+                for w in zm_g_bars(m, deg) {
+                    let g = self.gens.intern(ZBAR, &w);
+                    out.push(Term { g, c });
+                }
+            }
+            TOp::ZmH(m) => {
+                let v = self.zm_h_tilde(m, g);
+                for &(_, x, k) in v.iter() {
+                    out.push(Term { g: x, c: mul_c(c, k) });
                 }
             }
             TOp::Blocks(ref l, _) => {
@@ -879,7 +924,7 @@ impl Core {
         if let Some(&r) = self.numbers.get(&key) {
             return r;
         }
-        let &TSpace::Fibration(base, fibre, Twist::Whitehead(z2, k, class)) = self.tspace(total) else {
+        let &TSpace::Fibration(base, fibre, Twist::Whitehead(modulus, k, class)) = self.tspace(total) else {
             panic!("a Whitehead fibration is expected")
         };
         let mut w = [0u32; 64];
@@ -887,7 +932,7 @@ impl Core {
         let (mut zero, mut len) = (true, 2);
         if n == k {
             let c = self.class_value(total, class, n, x);
-            let c = if z2 { c & 1 } else { c };
+            let c = reduce(c, modulus);
             w[2] = i32::try_from(c).expect("coefficient overflow") as u32;
             (zero, len) = (c == 0, 3);
         } else {
@@ -1055,6 +1100,105 @@ impl Core {
     }
 }
 
+impl Core {
+    /// ZM1-RDCT-H before the tensor product with Z: h~ in the bar resolution of
+    /// Z/m, on the basis element [w] (a simplex of K-G-1), as a list of (group
+    /// element, simplex, coefficient).  h~(x) = s(x - g~f~(x) - h~(dx)) with
+    /// s(t[w]) = [t|w], h~ extended Z/m-linearly; see k-g-n.lisp.
+    fn zm_h_tilde(&mut self, m: u32, g: Gen) -> Arc<Vec<(u32, Gen, i32)>> {
+        if let Some(r) = self.zm_h.get(&(m, g)) {
+            return r.clone();
+        }
+        let w: Vec<u32> = self.gens.get(ZBAR, g).to_vec();
+        let n = w.len();
+        let mut z: HashMap<(u32, Gen), i64> = HashMap::new();
+        fn add(z: &mut HashMap<(u32, Gen), i64>, key: (u32, Gen), c: i64) {
+            if c == 0 {
+                return;
+            }
+            let e = z.entry(key).or_insert(0);
+            *e += c;
+            if *e == 0 {
+                z.remove(&key);
+            }
+        }
+        if n > 0 {
+            add(&mut z, (0, g), 1);
+            let count = zm_f_value(m, &w);
+            if count != 0 {
+                let bars = zm_g_bars(m, n as u32);
+                let gbars: Vec<Gen> = bars.iter().map(|b| self.gens.intern(ZBAR, b)).collect();
+                for t in 0..if n % 2 == 0 { 1 } else { count } {
+                    for &b in &gbars {
+                        add(&mut z, (t, b), -1);
+                    }
+                }
+            }
+            // - h~(dx): the faces, with the group element of the first one
+            let mut faces: Vec<(u32, i64, Vec<u32>)> = vec![(w[0], 1, w[1..].to_vec())];
+            for i in 1..n {
+                let k = (w[i - 1] + w[i]) % m;
+                if k != 0 {
+                    let mut v = w[..i - 1].to_vec();
+                    v.push(k);
+                    v.extend_from_slice(&w[i + 1..]);
+                    faces.push((0, if i % 2 == 1 { -1 } else { 1 }, v));
+                }
+            }
+            faces.push((0, if n % 2 == 1 { -1 } else { 1 }, w[..n - 1].to_vec()));
+            for (t, c, v) in faces {
+                let f = self.gens.intern(ZBAR, &v);
+                let r = self.zm_h_tilde(m, f);
+                for &(t2, x, c2) in r.iter() {
+                    add(&mut z, ((t + t2) % m, x), -c * c2 as i64);
+                }
+            }
+        }
+        let mut r = Vec::new();
+        for ((t, x), c) in z {
+            if t != 0 {
+                let mut v = vec![t];
+                v.extend_from_slice(self.gens.get(ZBAR, x));
+                let x = self.gens.intern(ZBAR, &v);
+                r.push((0, x, i32::try_from(c).expect("coefficient overflow")));
+            }
+        }
+        r.sort_unstable();
+        let r = Arc::new(r);
+        self.zm_h.insert((m, g), r.clone());
+        r
+    }
+}
+
+/// ZM-F-VALUE: f~ on [w] is the sum of the T^t, t < value, times EM for an odd
+/// length; f[w] = value EM.
+fn zm_f_value(m: u32, w: &[u32]) -> u32 {
+    let carry = |a: u32, b: u32| a + b >= m;
+    if w.len() % 2 == 0 {
+        if w.chunks_exact(2).all(|p| carry(p[0], p[1])) { 1 } else { 0 }
+    } else if w[1..].chunks_exact(2).all(|p| carry(p[0], p[1])) {
+        w[0]
+    } else {
+        0
+    }
+}
+
+/// ZM-G-BARS: the simplices of g(EM_n), each with the coefficient 1
+fn zm_g_bars(m: u32, n: u32) -> Vec<Vec<u32>> {
+    let mut r: Vec<Vec<u32>> = vec![Vec::new()];
+    for _ in 0..n / 2 {
+        r = r.into_iter().flat_map(|tail| (1..m).map(move |i| {
+            let mut v = vec![i, 1];
+            v.extend_from_slice(&tail);
+            v
+        })).collect();
+    }
+    if n % 2 == 1 {
+        r.iter_mut().for_each(|v| v.insert(0, 1));
+    }
+    r
+}
+
 /// See `Core::class_simplex`.
 fn class_values(faces: &[Arc<[u32]>], n: u32, class: u32, k: u32) -> Vec<u32> {
     assert!(n < 24, "dimension too large");
@@ -1095,7 +1239,7 @@ fn class_values(faces: &[Arc<[u32]>], n: u32, class: u32, k: u32) -> Vec<u32> {
 
 /// The values of a cocycle as `Core::cocycle` gives them, from the ones given by
 /// `Core::class_simplex`.
-fn first_cocycle(values: &[u32], small: u32, high: u32, z2: bool) -> Vec<(u32, i64)> {
+fn first_cocycle(values: &[u32], small: u32, high: u32, modulus: u32) -> Vec<(u32, i64)> {
     let full = mask(high);
     let mut last = vec![0i64; full as usize + 1]; // by the other vertices
     for (k, &x) in (0..=full).rev().filter(|k| k.count_ones() == small).zip(values) {
@@ -1113,22 +1257,19 @@ fn first_cocycle(values: &[u32], small: u32, high: u32, z2: bool) -> Vec<(u32, i
             rest &= rest - 1;
             s = -s;
         }
-        (k, if z2 { x & 1 } else { x })
+        (k, reduce(x, modulus))
     }).collect()
 }
 
 /// The common beginning of the functions *-COCYCLE-GBAR*: the cocycles on the
 /// simplices of odd (second) and even numbers, the first one corrected.
-fn split(c: Vec<(u32, i64)>, z2: bool) -> (Vec<(u32, i64)>, Vec<(u32, i64)>) {
+fn split(c: Vec<(u32, i64)>, modulus: u32) -> (Vec<(u32, i64)>, Vec<(u32, i64)>) {
     let half = |b: u32| c.iter().filter(move |x| x.0 & 1 == b).map(|x| (x.0 >> 1, x.1)).collect::<Vec<_>>();
     let (c1, mut c2) = (half(0), half(1));
     for x in c2.iter_mut().filter(|x| x.0 & 1 == 0) {
         // in increasing order of the numbers
         let y = c1[c1.binary_search_by_key(&(x.0 + 1), |y| y.0).expect("bad cocycle")].1;
-        x.1 = x.1.checked_sub(y).expect("coefficient overflow");
-        if z2 {
-            x.1 &= 1;
-        }
+        x.1 = reduce(x.1.checked_sub(y).expect("coefficient overflow"), modulus);
     }
     (c1, c2)
 }

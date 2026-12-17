@@ -634,5 +634,12 @@
            #:ZM-FUNDAMENTAL-GMSM
            #:ZM-WHITEHEAD
            #:ZM-WHITEHEAD-SINTR
+           #:ZM-PERIODIC
+           #:ZM1-RDCT
+
+           ;; new-smith.lisp
+
+           #:CHML-CLSS-ORDERS
+           #:CHML-CLSS-SUMMANDS
 
            ))

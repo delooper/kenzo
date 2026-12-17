@@ -447,6 +447,12 @@
 
 (DEFUN MOORE (pii dmns)
    (declare (type fixnum pii dmns))
+   ;; The faces of N(dmns+1) are M(dmns) for the even indices below 2 pii, so
+   ;; that the boundary is pii M only if dmns+1 >= 2 pii - 2; otherwise the
+   ;; faces and the boundary disagree, and every construction which uses the
+   ;; faces (products, loop spaces, fibrations) would be wrong.
+   (when (< dmns (- (* 2 pii) 3))
+     (error "MOORE: (moore ~D ~D) needs a dimension at least 2*~D-3 = ~D." pii dmns pii (- (* 2 pii) 3)))
    (the simplicial-set
       (build-smst
          :cmpr #'moore-cmpr

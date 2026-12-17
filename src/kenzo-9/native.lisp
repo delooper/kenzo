@@ -18,8 +18,8 @@
 ;;;
 ;;; At present the constructors used by the effective homology of (iterated)
 ;;; loop spaces are known, over any simplicial set with an effective basis, and
-;;; those of the K(Z,n) and K(Z/2,n) and of the total spaces of the fibrations
-;;; HOPF-FIBRATION, Z-WHITEHEAD and Z2-WHITEHEAD.
+;;; those of the K(Z,n), K(Z/2,n) and K(Z/m,n) (K-ZM) and of the total spaces
+;;; of the fibrations HOPF-FIBRATION, Z-WHITEHEAD, Z2-WHITEHEAD and ZM-WHITEHEAD.
 ;;;
 
 (DEFVAR *NATIVE* :auto)
@@ -101,7 +101,13 @@
 ;; their generators are written as simplices of these spaces, see towers.rs.
 (EVAL-WHEN (:compile-toplevel :load-toplevel :execute)
   (DEFCONSTANT +NATIVE-CIRCLE+ 1000000)
-  (DEFCONSTANT +NATIVE-Z-CHCM+ 1000001))
+  (DEFCONSTANT +NATIVE-Z-CHCM+ 1000001)
+  (DEFCONSTANT +NATIVE-PERIODIC+ 1000002))
+
+(DEFUN NATIVE-KZM1-P (chcm)
+  ;; K(Z/m,1) of k-g-n.lisp: m, or NIL
+  (and (eq 'k-g-1 (first (orgn chcm)))
+       (cyclic-group-order (second (orgn chcm)))))
 
 #+(and sbcl 64-bit)
 (progn
@@ -185,6 +191,7 @@
                     '(loop-space crts-prdc twisted-crts-prdc
                       k-z-1 classifying-space fibration-total)))
        (not (native-rp-infinity-p chcm))
+       (not (native-kzm1-p chcm))
        (functionp (basis chcm))))
 
 (DEFUN NATIVE-LEAF-INDEX (core chcm dmns gmsm)
@@ -237,7 +244,9 @@
            (put 2)
            (put dgop1) (sub (sorc arg1) (- degr (logcount dgop1)) gmsm1)
            (put dgop2) (sub (trgt arg1) (- degr (logcount dgop2)) gmsm2)))
-        (k-z-1
+        ((k-z-1 k-g-1)
+         (unless (or (eq maker 'k-z-1) (native-kzm1-p chcm))
+           (native-unknown (list 'generator 'of chcm (orgn chcm))))
          (put 5) (put (length gnrt))
          (dolist (item gnrt)
            (unless (typep item 'fixnum)
@@ -269,6 +278,8 @@
          (put 0) (put +native-circle+) (put degr) (put 0))
         (z-chcm
          (put 0) (put +native-z-chcm+) (put 0) (put 0))
+        (zm-periodic
+         (put 0) (put +native-periodic+) (put degr) (put 0))
         (t
          (when (native-rp-infinity-p chcm)
            (put 0) (put (native-space core chcm)) (put gnrt) (put 0)
@@ -318,6 +329,7 @@
                       (case space
                         (#.+native-circle+ (if (zerop dmns) '* 's1))
                         (#.+native-z-chcm+ :z-gnrt)
+                        (#.+native-periodic+ 'em)
                         (t (let ((simplices (gethash space (nc-leaves core))))
                              (if (eq simplices :rp-infinity)
                                  dmns
@@ -373,6 +385,11 @@
                (list 3 (native-space core arg1)
                      (native-space core (loop-space arg1)))))
             (k-z-1 (native-send core "kz_space" (list 4)))
+            (k-g-1
+             (let ((m (native-kzm1-p smst)))
+               (unless m
+                 (native-unknown (list 'simplicial-set smst (orgn smst))))
+               (native-send core "kz_space" (list 8 m))))
             (classifying-space
              (native-send core "kz_space" (list 6 (native-space core arg1))))
             (fibration-total
@@ -389,11 +406,13 @@
 (DEFUN NATIVE-TWIST (core fibration)
   ;; the code of a twisting operator
   (destructuring-bind (&optional maker arg1 arg2 &rest rest) (orgn fibration)
-    (declare (ignore rest))
     (case maker
       (hopf-fibration (list 0 arg1))
       (z-whitehead (list 1 (- (degr arg2)) (native-mrph core arg2)))
       (z2-whitehead (list 2 (- (degr arg2)) (native-mrph core arg2)))
+      ;; (zm-whitehead m smst chml-clss)
+      (zm-whitehead (list 3 arg1 (- (degr (first rest)))
+                          (native-mrph core (first rest))))
       (t (native-unknown (list 'fibration fibration (orgn fibration)))))))
 
 (DEFUN NATIVE-LEAF (core smst)
@@ -511,6 +530,9 @@
         (kz1-rdct-f (list 36))
         (kz1-rdct-g (list 37))
         (kz1-rdct-h (list 38))
+        (zm1-rdct-f (list 41 arg1))
+        (zm1-rdct-g (list 42 arg1))
+        (zm1-rdct-h (list 43 arg1))
         (cmps (native-cmps-code core arg1 arg2 (first rest)))
         (t (native-unknown (list* 'morphism maker arg1 arg2 rest)))))))
 
@@ -566,6 +588,7 @@
                               (native-mrph core (dffr arg2))))
              (vrtc-cobar (list 14 (native-mrph core (dffr arg1))))
              (circle (list 0))
+             (zm-periodic (list 40 arg1))
              (vrtc-bar (list 29 (native-mrph core (dffr arg1))))
              (bicone
               (flet ((m (mrph) (native-mrph core mrph)))

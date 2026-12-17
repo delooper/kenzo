@@ -39,13 +39,20 @@
 |#
 
 (DEFUN S-CMPR (symbol1 symbol2)
+   ;; the order of the names; one comparison of the names, none if EQ
    (declare (symbol symbol1 symbol2))
    (the cmpr
-      (if (string< symbol1 symbol2)
-         :less
-         (if (string= symbol1 symbol2)
-            :equal
-            :greater))))
+      (if (eq symbol1 symbol2)
+         :equal
+         (let* ((name1 (symbol-name symbol1))
+                (name2 (symbol-name symbol2))
+                (m (mismatch name1 name2)))
+            (declare (string name1 name2))
+            (cond ((null m) :equal)
+                  ((= m (length name1)) :less)
+                  ((= m (length name2)) :greater)
+                  ((char< (char name1 m) (char name2 m)) :less)
+                  (t :greater))))))
 
 (DEFUN F-CMPR (n1 n2)
    (declare (type fixnum n1 n2))

@@ -4,7 +4,7 @@
 
 use crate::dgop::*;
 use crate::store::*;
-use crate::towers::{CIRCLE, TOp, TSpace, Twist};
+use crate::towers::{CIRCLE, PERIODIC, TOp, TSpace, Twist};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
@@ -149,6 +149,8 @@ pub struct Core {
     words: Vec<Vec<u32>>,
     null_loop: Gen,
     null_allp: Gen,
+    /// ZM1-RDCT-H in the bar resolution: (m, simplex) -> (group element, simplex, coefficient)*
+    pub(crate) zm_h: HashMap<(u32, Gen), Arc<Vec<(u32, Gen, i32)>>>,
 }
 
 #[inline(always)]
@@ -219,7 +221,7 @@ impl Core {
         Core {
             faces: Default::default(), twists: Default::default(), classes: Default::default(),
             numbers: Default::default(), class_numbers: Default::default(), class_faces: Vec::new(), cochains: Default::default(),
-            gens, null_loop, null_allp,
+            gens, null_loop, null_allp, zm_h: HashMap::new(),
             gr: Arc::new(Graph::default()), works: Vec::new(), export: Gens::new(), is_work: false, check: std::env::var_os("KENZO_NATIVE_CHECK").is_some(),
             threads: 1, ready: false, projections: Vec::new(), letters: Vec::new(), coproducts: HashMap::new(),
             caches: Vec::new(),
@@ -236,6 +238,9 @@ impl Core {
         assert!(!self.gr.nodes.iter().any(|n| n.deep), "towers and loop spaces together");
         for d in 0..2 {
             self.gens.base([CIRCLE, d, 0]); // also for the workspaces
+        }
+        for d in 0..64 {
+            self.gens.base([PERIODIC, d, 0]);
         }
         self.graph().towers = true;
     }
@@ -466,7 +471,7 @@ impl Core {
                 TOp::BarVrtcDffr(f) | TOp::BarHrznDffr(f) | TOp::BarMrph(f) => all(&[f]),
                 TOp::BarHmtp(f, h) => all(&[f, h]),
                 TOp::BarAprd | TOp::CircleAprd | TOp::GroupProduct(_) | TOp::Kz1F | TOp::Kz1G
-                | TOp::Kz1H => Some(false),
+                | TOp::Kz1H | TOp::PeriodicDffr(_) | TOp::ZmF(_) | TOp::ZmG(_) | TOp::ZmH(_) => Some(false),
                 _ => None,
             },
             _ => None,
@@ -516,7 +521,7 @@ impl Core {
 
     /// The twisting cochain of the universal fibration, for the fibre of this one.
     fn universal_cochain(&mut self, total: Sp) -> Option<Mr> {
-        let &Space::Tower(TSpace::Fibration(_, fibre, Twist::Whitehead(z2, k, _))) = &self.gr.spaces[total] else {
+        let &Space::Tower(TSpace::Fibration(_, fibre, Twist::Whitehead(modulus, k, _))) = &self.gr.spaces[total] else {
             return None;
         };
         let base = self.add_space(Space::Tower(TSpace::Classifying(fibre)));
@@ -531,7 +536,7 @@ impl Core {
         let x = self.push_node(Op::Cmps(d, x), false);
         let p = self.push_node(Op::AwProj, false);
         let x = self.push_node(Op::Cmps(p, x), false);
-        Some(self.push_node(Op::Tower(TOp::Cochain(fibre, z2, k, x)), false))
+        Some(self.push_node(Op::Tower(TOp::Cochain(fibre, modulus, k, x)), false))
     }
 
     fn push_node(&mut self, op: Op, store: bool) -> Mr {

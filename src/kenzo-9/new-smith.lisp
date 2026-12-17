@@ -107,7 +107,7 @@
             (let ((pl (left pl01))
                   (pc (up (basecol mtrx2 ic)))
                   (sum 0))
-              (declare (type t-mat pl pc) (type fixnum sum))
+              (declare (type t-mat pl pc) (type integer sum))
               (loop
                 (let ((ilic (icol pl))
                       (icil (ilig pc)))
@@ -198,7 +198,7 @@ m2
 
 (DEFUN EXTRACT-TERM (matrix il ic)
   (declare (type matrice matrix) (type fixnum ic il))
-  (the fixnum
+  (the integer
     (do ((p (left (baselig matrix il)) (left p)))
         (nil)
       (declare (type t-mat p))
@@ -274,12 +274,11 @@ m2
 |#
 
 (DEFUN SAFE-* (arg1 arg2)
-  (declare (type fixnum arg1 arg2))
-  (let ((rslt (* arg1 arg2)))
-    (declare (type integer rslt))
-    (if (typep rslt 'fixnum)
-        rslt
-      (error "Fixnum-overflow in (safe-* ~D ~D)." arg1 arg2))))
+  ;; Matrix entries are Lisp integers: machine integers (fixnums) that
+  ;; become bignums only when a result overflows.  This used to signal
+  ;; an error on overflow instead.
+  (declare (type integer arg1 arg2))
+  (* arg1 arg2))
 
 #|
 (safe-* 23170 23170)
@@ -287,12 +286,11 @@ m2
 |#
 
 (DEFUN SAFE-+ (arg1 arg2)
-  (declare (type fixnum arg1 arg2))
-  (let ((rslt (+ arg1 arg2)))
-    (declare (type integer rslt))
-    (if (typep rslt 'fixnum)
-        rslt
-      (error "Fixnum-overflow in (safe-+ ~D ~D)." arg1 arg2))))
+  ;; Matrix entries are Lisp integers: machine integers (fixnums) that
+  ;; become bignums only when a result overflows.  This used to signal
+  ;; an error on overflow instead.
+  (declare (type integer arg1 arg2))
+  (+ arg1 arg2))
 
 #|
 (safe-+ 268435456 268435455)
@@ -304,7 +302,7 @@ m2
   ;; line2 := line2 + lambda * line1
   (declare
    (type matrice mtrx)
-   (type fixnum lambda iline1 iline2))
+   (type integer lambda) (type fixnum iline1 iline2))
   (the matrice
     (let ((mark1 (extract-line mtrx iline1))
           (mark2 (extract-line mtrx iline2))
@@ -333,7 +331,7 @@ m2
                  (push (list icol2 (second (pop mark2))) new-line2))
                 (t (let ((new-val (safe-+ (safe-* lambda (second (pop mark1)))
                                      (second (pop mark2)))))
-                     (declare (type fixnum new-val))
+                     (declare (type integer new-val))
                      (unless (zerop new-val)
                        (push (list icol1 new-val) new-line2)))))))
       (new-line mtrx iline2 new-line2)
@@ -348,7 +346,7 @@ m2
   ;; col2 := col2 + lambda * col1
   (declare
    (type matrice mtrx)
-   (type fixnum lambda icol1 icol2))
+   (type integer lambda) (type fixnum icol1 icol2))
   (the matrice
     (let ((mark1 (extract-column mtrx icol1))
           (mark2 (extract-column mtrx icol2))
@@ -377,7 +375,7 @@ m2
                  (push (list ilig2 (second (pop mark2))) new-column2))
                 (t (let ((new-val (safe-+ (safe-* lambda (second (pop mark1)))
                                      (second (pop mark2)))))
-                     (declare (type fixnum new-val))
+                     (declare (type integer new-val))
                      (unless (zerop new-val)
                        (push (list ilig1 new-val) new-column2)))))))
       (new-column mtrx icol2 new-column2)
@@ -541,12 +539,9 @@ m2
 |#
 
 (DEFUN SAFE-- (arg)
-  (declare (type fixnum arg))
-  (let ((rslt (- arg)))
-    (declare (type integer rslt))
-    (if (typep rslt 'fixnum)
-        rslt
-      (error "Fixnum-overflow in (SAFE-- ~D)." arg))))
+  ;; May return a bignum: see SAFE-*.
+  (declare (type integer arg))
+  (- arg))
 
 #|
 (safe-- -536870911)
@@ -602,7 +597,7 @@ m2
 
 (DEFUN MINIMAL-TERM (matrix begin)
   (declare (type matrice matrix) (type fixnum begin))
-  (the (values fixnum fixnum fixnum)
+  (the (values integer fixnum fixnum)
     (do ((il (line-number matrix) (1- il))
          (min 0)
          (min-il -1)
@@ -610,12 +605,12 @@ m2
         ((< il begin)
          (return-from minimal-term
            (values min min-il min-ic)))
-      (declare (type fixnum il min min-il min-ic))
+      (declare (type fixnum il min-il min-ic) (type integer min))
       (do ((p (left (baselig matrix il)) (left p)))
           ((< (icol p) begin))
         (declare (type t-mat p))
         (let ((term (abs (val p))))
-          (declare (type fixnum term))
+          (declare (type integer term))
           (when (eql term 1)
             (return-from minimal-term (values 1 il (icol p))))
           (when (plusp term)
@@ -646,21 +641,21 @@ m2
   ;;               or ic = begin and il > begin
   ;; asserts c defined and non-null
   (declare (type matrice matrix) (type fixnum begin))
-  (the (values fixnum fixnum fixnum)
+  (the (values integer fixnum fixnum)
     (let ((min 0) (min-il -1) (min-ic -1)
           (corner (do ((p (left (baselig matrix begin)) (left p)))
                       ((eql (icol p) begin) (val p))
                     (declare (type t-mat p))
                     (when (zerop (icol p))
                       (error "Illegal matrix in MINIMAL-REST-1")))))
-      (declare (type fixnum min min-il min-ic corner))
+      (declare (type fixnum min-il min-ic) (type integer min corner))
       (assert (not (zerop corner)))
       (do ((p (left (baselig matrix begin)) (left p)))
           ((eql (icol p) begin))
         (declare (type t-mat p))
         (let ((term (abs (second (multiple-value-list
                                   (round (val p) corner))))))
-          (declare (type fixnum term))
+          (declare (type integer term))
           (when (= term 1)
             (return-from minimal-rest-1 (values 1 begin (icol p))))
           (when (plusp term)
@@ -673,7 +668,7 @@ m2
         (declare (type t-mat p))
         (let ((term (abs (second (multiple-value-list
                                   (round (val p) corner))))))
-          (declare (type fixnum term))
+          (declare (type integer term))
           (when (= term 1)
             (return-from minimal-rest-1 (values 1 (ilig p) begin)))
           (when (plusp term)
@@ -694,14 +689,14 @@ m2
   ;; This function looks for the minimal rest of the division
   ;; of M_{il,ic} by c for il > begin and ic > begin.
   (declare (type matrice matrix) (type fixnum begin))
-  (the (values fixnum fixnum fixnum)
+  (the (values integer fixnum fixnum)
     (let ((min 0) (min-il -1) (min-ic -1)
           (corner (do ((p (left (baselig matrix begin)) (left p)))
                       ((eql (icol p) begin) (val p))
                     (declare (type t-mat p))
                     (when (zerop (icol p))
                       (error "Illegal matrix in MINIMAL-REST-1")))))
-      (declare (type fixnum min min-il min-ic corner))
+      (declare (type fixnum min-il min-ic) (type integer min corner))
       (assert (not (zerop corner)))
       (do ((il (line-number matrix) (1- il)))
           ((eql il begin))
@@ -711,7 +706,7 @@ m2
           (declare (type t-mat p))
           (let ((term (abs (second (multiple-value-list
                                     (round (val p) corner))))))
-            (declare (type fixnum term))
+            (declare (type integer term))
             (when (= 1 term)
               (return-from minimal-rest-2 (values 1 il (icol p))))
             (when (plusp term)
@@ -737,7 +732,7 @@ m2
       (when (< begin ic)
         (column-swap-5 mtrx-list begin ic))
       (let ((corner (extract-term (third mtrx-list) begin begin)))
-        (declare (type fixnum corner))
+        (declare (type integer corner))
         (when (minusp corner)
           (line-minus-5 mtrx-list begin)))
       mtrx-list)))
@@ -791,7 +786,7 @@ m
     (let ((corner (extract-term mtrx begin begin))
           (pc0 (basecol mtrx begin))
           (pl0 (baselig mtrx begin)))
-      (declare (type fixnum corner) (type t-mat pc0 pl0))
+      (declare (type integer corner) (type t-mat pc0 pl0))
       (do ((p (up pc0) (up pc0)))
           (nil)
         (declare (type t-mat p))
@@ -800,7 +795,7 @@ m
           (when (eql il begin)
             (return))
           (let ((lambda (safe-- (/ (val p) corner))))
-            (declare (type fixnum lambda))
+            (declare (type integer lambda))
             (line-op-5 mtrx-list lambda begin il))))
       (do ((p (left pl0) (left pl0)))
           (nil)
@@ -810,7 +805,7 @@ m
           (when (eql ic begin)
             (return))
           (let ((lambda (safe-- (/ (val p) corner))))
-            (declare (type fixnum lambda))
+            (declare (type integer lambda))
             (column-op-5 mtrx-list lambda begin ic))))
       mtrx-list)))
 
@@ -838,7 +833,7 @@ m
         (declare (type matrice matrix) (type fixnum begin))
         (loop
           (multiple-value-bind (term il ic) (minimal-term matrix begin)
-            (declare (type fixnum term il ic))
+            (declare (type integer term) (type fixnum il ic))
             ;; (format t "~%*BEGIN* = ~D ; MIN = ~D." begin term)
             (when (zerop term)
               (return-from list-smith mtrx-list))
@@ -848,13 +843,13 @@ m
             )
           (loop
             (multiple-value-bind (term il ic) (minimal-rest-1 matrix begin)
-              (declare (type fixnum term il ic))
+              (declare (type integer term) (type fixnum il ic))
               (cond ((zerop term)
                      (pivott mtrx-list begin)
                      ; (print (list 2 t2))
                      ; (break)
                      (multiple-value-bind (term il ic) (minimal-rest-2 matrix begin)
-                       (declare (type fixnum term il) (ignore ic))
+                       (declare (type integer term) (type fixnum il) (ignore ic))
                        (cond ((zerop term)
                               (return))
                              (t
@@ -982,9 +977,9 @@ m
                      (return-from rslt (zero-cmbn degr)))
                    (unless (= degr f+1)
                      (return-from rslt cmbn))
-                   (let ((rslt-cffcs (make-array m-n :element-type 'fixnum
+                   (let ((rslt-cffcs (make-array m-n :element-type 't
                                                  :initial-element 0)))
-                     (declare (type (array fixnum *) rslt-cffcs))
+                     (declare (type (array t *) rslt-cffcs))
                      (do ((cmbn-mark list (cdr cmbn-mark))
                           (basis-mark f+1-basis)
                           (ic #|0|# 1))
@@ -1010,7 +1005,7 @@ m
                         (list term-list)
                         (type fixnum il))
                        (let ((cffc (aref rslt-cffcs il)))
-                         (declare (type fixnum cffc))
+                         (declare (type integer cffc))
                          (unless (zerop cffc)
                            (push (term cffc (gnrt-name il)) term-list))))))))
       (the intr-mrph #'rslt))))
@@ -1045,9 +1040,9 @@ m
                  (with-cmbn (degr list) cmbn
                    (unless (= degr f+1)
                      (return-from rslt cmbn))
-                   (let ((rslt-cffcs (make-array m :element-type 'fixnum
+                   (let ((rslt-cffcs (make-array m :element-type 't
                                                  :initial-element 0)))
-                     (declare (type (array fixnum *) rslt-cffcs))
+                     (declare (type (array t *) rslt-cffcs))
                      (do ((cmbn-mark list (cdr cmbn-mark))
                           (basis-mark (gnrt-name-basis m-n))
                           (ic #|0|# 1))
@@ -1069,7 +1064,7 @@ m
                                                  :list term-list))
                        (declare (list term-list) (type fixnum il))
                        (let ((cffc (aref rslt-cffcs il)))
-                         (declare (type fixnum cffc))
+                         (declare (type integer cffc))
                          (unless (zerop cffc)
                            (push (term cffc (nth il f+1-basis)) term-list))))))))
       (the intr-mrph #'rslt))))
@@ -1096,9 +1091,9 @@ m
                  (with-cmbn (degr list) cmbn
                    (unless (= degr first)
                      (return-from rslt (zero-cmbn (1+ degr))))
-                   (let ((rslt-cffcs (make-array m :element-type 'fixnum
+                   (let ((rslt-cffcs (make-array m :element-type 't
                                                  :initial-element 0)))
-                     (declare (type (array fixnum *) rslt-cffcs))
+                     (declare (type (array t *) rslt-cffcs))
                      (do ((cmbn-mark list (cdr cmbn-mark))
                           (basis-mark f-basis)
                           (ic 1))
@@ -1122,7 +1117,7 @@ m
                                                  :list term-list))
                        (declare (list term-list) (type fixnum il))
                        (let ((cffc (aref rslt-cffcs il)))
-                         (declare (type fixnum cffc))
+                         (declare (type integer cffc))
                          (unless (zerop cffc)
                            (push (term cffc (nth il f+1-basis)) term-list))))))))
       (the intr-mrph #'rslt))))
@@ -1328,43 +1323,106 @@ m
 (time (homology s3-5 6))
 |#
 
-(DEFUN CHML-CLSS-INTR (chcm first)
+(DEFUN MTRX-ROW (mtrx i)
+  ;; the line I of MTRX, as a simple-vector indexed from 0
+  (declare (type matrice mtrx) (type fixnum i))
+  (let ((v (make-array (column-number mtrx) :initial-element 0)))
+    (dotimes (j (column-number mtrx) v)
+      (setf (svref v j) (terme mtrx i (1+ j))))))
+
+(DEFUN CHML-CLSS-SUMMANDS (chcm first)
+  ;; The cyclic summands of H_first(CHCM), as a list of (order coefficients),
+  ;; order 0 for a summand Z, the torsion summands first, by increasing order.
+  ;; COEFFICIENTS, a simple-vector indexed like the basis of C_first of the
+  ;; effective complex, is the coordinate on this summand: a cocycle mod order.
+  ;;
+  ;; P^-1 A Q = D, the Smith form of A: C_first <- C_first+1, gives the basis
+  ;; e_i (columns of P) of C_first, and the boundaries are spanned by the d_i e_i
+  ;; with d_i /= 0.  The line i of P^-1 is the coordinate on Z/d_i if d_i > 1.
+  ;; The other e_i span W, and the cycles of W are the free part of H_first: if
+  ;; B = (d_first restricted to W) = U D' V^-1, the kernel of B is spanned by the
+  ;; columns of V beyond its rank, and the dual coordinates are the lines of
+  ;; V^-1 composed with the coordinates on W.
   (declare (type chain-complex chcm) (type fixnum first))
   (let* ((echcm (echcm chcm))
-         (cmpr (cmpr echcm))
-         (basis (basis echcm))
-         (f-basis (funcall basis first))
          (mtrx-list (smith (chcm-mtrx echcm (1+ first))))
+         (p (first mtrx-list))
          (p-1 (second mtrx-list))
          (smith (third mtrx-list))
          (n (line-number smith))
-         (m (column-number smith))       
-#|       (diag-indx (dotimes (indx (min n m)
-                                   (if (> n m)
-                                       m
-                                     (error "In CHML-CLSS, the cohomology-group ~@
-                                      is null.")))
-                      (declare (type fixnum indx))
-                      (unless (= 1 (terme smith indx indx))
-                        (return indx)))))
-|#
-         (diag-indx (do ((indx 1 (1+ indx))
-                         (diag-length (min n m)))
-                        ((> indx diag-length)
-                         (if (> n m)
-                             (1+ m)
-                           (error "In CHML-CLSS, the cohomology-group ~@
-                                      is null.")))
-                      (declare (type fixnum indx diag-length))
-                      (unless (= 1 (terme smith indx indx))
-                        (return indx)))))
+         (m (column-number smith))
+         (torsion +empty-list+)
+         (w +empty-list+))
+    (declare (type chain-complex echcm) (list mtrx-list torsion w)
+             (type matrice p p-1 smith) (type fixnum n m))
+    (do ((i 1 (1+ i)))
+        ((> i n))
+      (declare (type fixnum i))
+      (let ((d (if (<= i m) (abs (terme smith i i)) 0)))
+        (cond ((zerop d) (push i w))
+              ((> d 1) (push (list d (mtrx-row p-1 i)) torsion)))))
+    (setf w (nreverse w))
+    (append
+     (nreverse torsion)
+     (when w
+       (let* ((dn (if (plusp first) (chcm-mtrx echcm first) nil))
+              (l (if dn (line-number dn) 0))
+              (b (creer-matrice (max l 1) (length w))))
+         (declare (type matrice b) (type fixnum l))
+         ;; B = d_first P[:, w]
+         (when (plusp l)
+           (do ((jw w (cdr jw))
+                (j 1 (1+ j)))
+               ((endp jw))
+             (declare (type fixnum j))
+             (dotimes (r l)
+               (let ((v (loop for k from 1 to n
+                              sum (* (terme dn (1+ r) k) (terme p k (car jw))))))
+                 (unless (zerop v)
+                   (inserer-terme (baselig b (1+ r)) (basecol b j) v))))))
+         (let* ((ls (smith b))
+                (db (third ls))
+                (v-1 (fifth ls))
+                (rank (loop for k from 1 to (min (line-number db) (column-number db))
+                            count (/= 0 (terme db k k)))))
+           (declare (type matrice db v-1) (type fixnum rank))
+           (loop for j from (1+ rank) to (length w)
+                 collect (let ((coefs (make-array n :initial-element 0)))
+                           (do ((jw w (cdr jw))
+                                (tt 1 (1+ tt)))
+                               ((endp jw))
+                             (declare (type fixnum tt))
+                             (let ((c (terme v-1 j tt)))
+                               (unless (zerop c)
+                                 (let ((row (mtrx-row p-1 (car jw))))
+                                   (dotimes (k n)
+                                     (incf (svref coefs k) (* c (svref row k))))))))
+                           (list 0 coefs)))))))))
+
+(DEFUN CHML-CLSS-ORDERS (chcm first)
+  ;; the orders of the cyclic summands of H_first(CHCM), 0 for Z, in the order
+  ;; of the argument SUMMAND of CHML-CLSS
+  (declare (type chain-complex chcm) (type fixnum first))
+  (mapcar #'first (chml-clss-summands chcm first)))
+
+(DEFUN CHML-CLSS-INTR (chcm first &optional (summand 0))
+  (declare (type chain-complex chcm) (type fixnum first summand))
+  (let* ((echcm (echcm chcm))
+         (cmpr (cmpr echcm))
+         (f-basis (funcall (basis echcm) first))
+         (summands (chml-clss-summands chcm first))
+         (coefs (progn
+                  (unless summands
+                    (error "In CHML-CLSS, the cohomology-group is null."))
+                  (unless (< -1 summand (length summands))
+                    (error "In CHML-CLSS, H_~D has ~D cyclic summands, not ~D."
+                           first (length summands) (1+ summand)))
+                  (second (nth summand summands)))))
     (declare
      (type chain-complex echcm)
      (type cmprf cmpr)
-     (type basis basis)
-     (type fixnum n m diag-indx)
-     (list f-basis mtrx-list)
-     (type matrice p-1 smith))
+     (list f-basis summands)
+     (simple-vector coefs))
     (flet ((rslt (cmbn)
                  (declare (type cmbn cmbn))
                  (with-cmbn (degr list) cmbn
@@ -1372,14 +1430,15 @@ m
                      (return-from rslt (zero-cmbn (- degr first))))
                    (do ((rslt 0)
                         (bmark f-basis)
-                        (ic 1)
+                        (ic 0)
                         (cmark list (cdr cmark)))
                        ((endp cmark)
                         (if (zerop rslt)
                             (zero-cmbn 0)
                           (term-cmbn 0 rslt :z-gnrt)))
                      (declare
-                      (type fixnum rslt)
+                      (type integer rslt)
+                      (type fixnum ic)
                       (list bmark cmark))
                      (with--term (cffc gnrt) cmark
                        (loop
@@ -1387,7 +1446,7 @@ m
                            (return))
                          (pop bmark)
                          (incf ic))
-                       (incf rslt (* cffc (terme p-1 diag-indx ic)))
+                       (incf rslt (* cffc (svref coefs ic)))
                        (pop bmark)
                        (incf ic))))))
       (the intr-mrph #'rslt))))
@@ -1412,16 +1471,18 @@ m
   (funcall c (cmbn 5 1 (first b5) 10 (second b5))))
 |#
 
-(DEFUN CHML-CLSS-LAST (chcm first)
+(DEFUN CHML-CLSS-LAST (chcm first &optional (summand 0))
   (declare
     (type chain-complex chcm)
-    (type fixnum first))
+    (type fixnum first summand))
   (the morphism
     (build-mrph
       :sorc (echcm chcm) :trgt (z-chcm) :degr (- first)
-      :intr (chml-clss-intr chcm first)
+      :intr (chml-clss-intr chcm first summand)
       :strt :cmbn
-      :orgn `(chml-clss ,chcm ,first))))
+      :orgn (if (zerop summand)
+                `(chml-clss ,chcm ,first)
+              `(chml-clss ,chcm ,first ,summand)))))
 
 #|
 (cat-init)
@@ -1442,12 +1503,16 @@ m
 (homology s3-6 0 7)
 |#
 
-(DEFUN CHML-CLSS (chcm first)
-  (declare (type chain-complex chcm) (type fixnum first))
+(DEFUN CHML-CLSS (chcm first &optional (summand 0))
+  ;; A cohomology class of degree FIRST of CHCM, (FIRST-1)-connected: the
+  ;; projection on the cyclic summand number SUMMAND (from 0) of H_first, in
+  ;; the order of CHML-CLSS-ORDERS.  A class with values in Z/d if the summand
+  ;; is Z/d, in Z if it is Z.
+  (declare (type chain-complex chcm) (type fixnum first summand))
   (the morphism
     (let* ((efhm (efhm chcm))
            (echcm (echcm chcm))
-           (chml-clss-last (chml-clss-last echcm first)))
+           (chml-clss-last (chml-clss-last echcm first summand)))
       (declare (type effective-homology efhm)
                (type chain-complex echcm)
                (type morphism chml-clss-last))

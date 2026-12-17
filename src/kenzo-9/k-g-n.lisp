@@ -10,7 +10,11 @@
 ;;; HOMOLOGY; K-G-1-GRIN called the macro GRIN; morphisms were kept in the list
 ;;; of chain complexes; declarations of variables which do not exist; the names
 ;;; K-ZM, ZM-WHITEHEAD... (m need not be prime); ZM-WHITEHEAD-SINTR no longer
-;;; composes CHML-CLSS with the equivalence, as Kenzo 9's CHML-CLSS does it.
+;;; composes CHML-CLSS with the equivalence, as Kenzo 9's CHML-CLSS does it;
+;;; ZM-COCYCLE-GBAR gave the group instead of its neutral element 0 to
+;;; G-BAR-ABSM.  For a cyclic group, K-G-1 now has the explicit reduction
+;;; ZM1-RDCT onto the periodic complex instead of the cylinder of the two
+;;; resolutions; the native core (native.lisp) knows it.
 ;;;
 ;;; (k-zm m n): K(Z/mZ, n), with effective homology from the periodic
 ;;; resolution of Z/mZ.  (zm-whitehead m X class): X (n-1)-connected, CLASS from
@@ -1802,10 +1806,183 @@
             (build-rdct :f lf :g lg :h lh :orgn `(cylinder left reduction ,f)))))))))
 
 
+;;;
+;;; K(Z/m,1): an explicit reduction onto the periodic complex.
+;;;
+;;; The chains of K(Z/m,1) (simplices = lists of residues 1..m-1) reduce onto
+;;; P_m: one generator EM in each degree, d EM_2k = m EM_2k-1, d EM_2k+1 = 0.
+;;; f and g are the standard comparison maps between the bar resolution and
+;;; the periodic resolution of Z/m, tensored with Z; with c(a,b) = 1 if
+;;; a+b >= m, else 0:
+;;;   f[a1|...|a2k]   = prod_j c(a2j-1, a2j) EM
+;;;   f[a1|...|a2k+1] = a1 prod_j c(a2j, a2j+1) EM
+;;;   g(EM_2k)   = sum [i1|1|i2|1|...|ik|1]
+;;;   g(EM_2k+1) = sum [1|i1|1|...|ik|1]          (every ij in 1..m-1)
+;;; h is computed in the bar resolution B (coefficients in Z[Z/m]):
+;;;   h~(x) = s(x - g~f~(x) - h~(dx)),   s(g[b]) = [g|b],
+;;; on the basis elements x = [a1|...|an], extended Z/m-linearly, then
+;;; tensored with Z.  fg = 1, gf + dh + hd = 1 and hh = fh = hg = 0 were
+;;; checked on every simplex for m = 2..6 (degrees <= 4..7) and m = 12
+;;; (degrees <= 3).
+;;;
+
+(DEFUN CYCLIC-GROUP-ORDER (group)
+  ;; m if group is (CYCLICGROUP m), else NIL
+  (let ((orgn (orgn group)))
+    (and (consp orgn)
+         (eq 'cyclic-group (first orgn))
+         (fourth orgn))))
+
+(DEFUN ZM-CARRY (m a b)
+  (declare (fixnum m a b))
+  (if (>= (+ a b) m) 1 0))
+
+(DEFUN ZM-F-VALUE (m bar)
+  ;; f~[bar] = sum_{t < value} T^t EM for an odd length, value EM for an even
+  ;; one; tensored with Z, f[bar] = value EM.
+  (declare (fixnum m) (list bar))
+  (if (evenp (length bar))
+      (loop for (a b) on bar by #'cddr
+            unless (= 1 (zm-carry m a b)) return 0
+            finally (return 1))
+      (if (loop for (a b) on (rest bar) by #'cddr
+                always (= 1 (zm-carry m a b)))
+          (first bar)
+          0)))
+
+(DEFUN ZM-G-BARS (m n)
+  ;; the simplices of g(EM_n), each with the coefficient +1
+  (declare (fixnum m n))
+  (let ((rslt (list +empty-list+)))
+    (dotimes (j (floor n 2))
+      (setf rslt (loop for tail in rslt
+                       nconc (loop for i from 1 below m collect (list* i 1 tail)))))
+    (if (oddp n) (mapcar #'(lambda (bar) (cons 1 bar)) rslt) rslt)))
+
+(DEFUN ZMB-ADD (table g bar c)
+  ;; adds c (g . bar) to a combination of the bar resolution, coded as a hash
+  ;; table (g . bar) -> coefficient; degenerate simplices are zero
+  (declare (hash-table table) (fixnum g c) (list bar))
+  (unless (or (zerop c) (member 0 bar))
+    (let* ((key (cons g bar))
+           (new (+ c (gethash key table 0))))
+      (if (zerop new)
+          (remhash key table)
+          (setf (gethash key table) new)))))
+
+(DEFUN MAKE-ZM-H~ (m)
+  ;; bar -> h~[bar], a list of ((g . bar) . coefficient), cached
+  (declare (fixnum m))
+  (let ((cache (make-hash-table :test 'equal)))
+    (labels ((h~ (bar)
+               (multiple-value-bind (value found) (gethash bar cache)
+                 (if found
+                     value
+                     (setf (gethash bar cache) (compute bar)))))
+             (compute (bar)
+               (let ((n (length bar))
+                     (z (make-hash-table :test 'equal))
+                     (rslt +empty-list+))
+                 (when (zerop n)
+                   (return-from compute +empty-list+))
+                 (zmb-add z 0 bar 1)
+                 (let ((count (zm-f-value m bar)))
+                   (when (plusp count)
+                     (let ((gbars (zm-g-bars m n)))
+                       (dotimes (tt (if (evenp n) 1 count))
+                         (dolist (b gbars) (zmb-add z tt b -1))))))
+                 (flet ((sub-h (g c face)
+                          (dolist (term (h~ face))
+                            (zmb-add z (mod (+ g (caar term)) m) (cdar term)
+                                     (- (* c (cdr term)))))))
+                   (sub-h (first bar) 1 (rest bar))
+                   (loop for i from 1 below n
+                         for k = (mod (+ (nth (1- i) bar) (nth i bar)) m)
+                         unless (zerop k)
+                           do (sub-h 0 (if (oddp i) -1 1)
+                                     (append (subseq bar 0 (1- i)) (list k)
+                                             (nthcdr (1+ i) bar))))
+                   (sub-h 0 (if (oddp n) -1 1) (butlast bar)))
+                 (maphash #'(lambda (key c)
+                              (unless (zerop (car key))
+                                (push (cons (cons 0 (cons (car key) (cdr key))) c)
+                                      rslt)))
+                          z)
+                 rslt)))
+      #'h~)))
+
+(DEFUN ZM-PERIODIC (m)
+  (declare (fixnum m))
+  (the chain-complex
+    (build-chcm
+     :cmpr #'(lambda (gnrt1 gnrt2) (declare (ignore gnrt1 gnrt2)) :equal)
+     :basis #'(lambda (degr) (if (minusp degr) +empty-list+ (list 'em)))
+     :bsgn 'em
+     :intr-dffr #'(lambda (degr gnrt)
+                    (declare (ignore gnrt))
+                    (if (and (plusp degr) (evenp degr))
+                        (term-cmbn (1- degr) m 'em)
+                        (zero-cmbn (1- degr))))
+     :strt :gnrt
+     :orgn `(zm-periodic ,m))))
+
+(DEFUN ZM1-RDCT (m)
+  (declare (fixnum m))
+  (the reduction
+    (let* ((k-zm-1 (k-zm-1 m))
+           (periodic (zm-periodic m))
+           (cmpr (cmpr k-zm-1))
+           (h~ (make-zm-h~ m)))
+      (build-rdct
+       :f (build-mrph
+           :sorc k-zm-1 :trgt periodic :degr 0
+           :intr #'(lambda (degr bar)
+                     (let ((value (zm-f-value m bar)))
+                       (if (zerop value)
+                           (zero-cmbn degr)
+                           (term-cmbn degr value 'em))))
+           :strt :gnrt :orgn `(zm1-rdct-f ,m))
+       :g (build-mrph
+           :sorc periodic :trgt k-zm-1 :degr 0
+           :intr #'(lambda (degr gnrt)
+                     (declare (ignore gnrt))
+                     (make-cmbn
+                      :degr degr
+                      :list (mapcar #'(lambda (bar) (term 1 bar))
+                                    (sort (zm-g-bars m degr)
+                                          #'(lambda (b1 b2)
+                                              (eq :less (funcall cmpr b1 b2)))))))
+           :strt :gnrt :orgn `(zm1-rdct-g ,m))
+       :h (build-mrph
+           :sorc k-zm-1 :trgt k-zm-1 :degr +1
+           :intr #'(lambda (degr bar)
+                     (let ((table (make-hash-table :test 'equal))
+                           (terms +empty-list+))
+                       (dolist (term (funcall h~ bar))
+                         (let ((new (+ (cdr term) (gethash (cdar term) table 0))))
+                           (setf (gethash (cdar term) table) new)))
+                       (maphash #'(lambda (b c)
+                                    (unless (zerop c) (push (term c b) terms)))
+                                table)
+                       (make-cmbn
+                        :degr (1+ degr)
+                        :list (sort terms #'(lambda (t1 t2)
+                                              (eq :less (funcall cmpr (gnrt t1) (gnrt t2))))))))
+           :strt :gnrt :orgn `(zm1-rdct-h ,m))
+       :orgn `(zm1-rdct ,m)))))
+
+
  (DEFMETHOD SEARCH-EFHM (smst (orgn (eql 'k-g-1)))
    (declare (type simplicial-group smst))
    (the equivalence
     (let* ((group (second (orgn smst)))
+           (m (cyclic-group-order group)))
+      (when m
+        ;; Z/m: the explicit reduction onto the periodic complex, above
+        (return-from search-efhm
+          (build-hmeq :lrdct (trivial-rdct smst) :rrdct (zm1-rdct m)
+                      :orgn `(efhm of ,smst))))
+     (let* (
            (rsltn1 (bar-rsltn group))
            (rsltn2 (resolution group))
            (f (zgmrph-twi (2rsltn-zgmrph rsltn1 rsltn2)))
@@ -1814,7 +1991,7 @@
            (k (zgmrph-twi (2rsltn-hmtpop rsltn2 rsltn1)))
            (rrdct (cylinder-rrdct f))
            (lrdct (cylinder-lrdct f g h k)))
-       (build-hmeq :lrdct lrdct :rrdct rrdct :orgn `(efhm of ,smst)))))
+       (build-hmeq :lrdct lrdct :rrdct rrdct :orgn `(efhm of ,smst))))))
 
  
         
@@ -1854,7 +2031,7 @@
                   (mod (cdr cons) m)))
        cocycle)
       (cond ((= n 1)
-	     (g-bar-absm (cyclicgroup m) (nreverse (mapcar #'cdr cocycle))))
+	     (g-bar-absm 0 (nreverse (mapcar #'cdr cocycle))))
 	    ((= n dmns)
 	     (let ((value (cdr (first cocycle))))
 	       (declare (fixnum value))

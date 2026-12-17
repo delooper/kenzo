@@ -1,8 +1,9 @@
 # Native core for Kenzo 9
 
 An optional library, written in Rust without dependencies, which evaluates the
-morphisms met in the effective homology of (iterated) loop spaces, of the K(Z,n)
-and K(Z/2,n), and of the Whitehead towers (homotopy groups). Kenzo still
+morphisms met in the effective homology of (iterated) loop spaces, of the K(Z,n),
+K(Z/2,n) and K(Z/m,n) (k-g-n.lisp), and of the Whitehead towers (homotopy
+groups), with stages killing Z, Z/2 or Z/m. Kenzo still
 constructs all the spaces, reductions and equivalences in Lisp; when a boundary
 matrix is computed, `src/kenzo-9/native.lisp` follows the `orgn` slots, builds
 the same graph of morphisms here, and asks for the columns.

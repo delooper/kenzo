@@ -380,6 +380,10 @@ pub unsafe extern "C" fn kz_mrph(h: *mut Handle, p: *const i64, n: i64) -> i64 {
             36 => Op::Tower(TOp::Kz1F),
             37 => Op::Tower(TOp::Kz1G),
             38 => Op::Tower(TOp::Kz1H),
+            40 => Op::Tower(TOp::PeriodicDffr(r.u())),
+            41 => Op::Tower(TOp::ZmF(r.u())),
+            42 => Op::Tower(TOp::ZmG(r.u())),
+            43 => Op::Tower(TOp::ZmH(r.u())),
             39 => {
                 let d = r.next() as i32;
                 let n = r.u();
