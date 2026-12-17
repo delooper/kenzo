@@ -611,4 +611,28 @@
            #:Z2-WHITEHEAD
            #:Z2-WHITEHEAD-SINTR
 
+           ;; k-g-n.lisp
+
+           #:AB-GROUP
+           #:BAR-RSLTN
+           #:BUILD-AB-GROUP
+           #:BUILD-GROUP
+           #:CYCLICGROUP
+           #:CYCLICGROUP-RSLTN
+           #:CYLINDER
+           #:GROUP
+           #:GROUP-HOMOLOGY
+           #:K-G
+           #:K-G-0
+           #:K-G-1
+           #:K-ZM
+           #:K-ZM-1
+           #:RESOLUTION
+           #:Z-GROUP
+           #:ZM-COCYCLE-GBAR
+           #:ZM-COCYCLE-GBAR-HEAD
+           #:ZM-FUNDAMENTAL-GMSM
+           #:ZM-WHITEHEAD
+           #:ZM-WHITEHEAD-SINTR
+
            ))

@@ -859,7 +859,6 @@ rslt)))
 
 (DEFMETHOD BAR((ab-algebra ab-algebra))
   (declare (type ab-algebra ab-algebra))
-  (print (list :AAAAA 'method-bar-ab-algebra))   ;;;xxx
   (the ab-algebra
        (let ((rslt (change-class (call-next-method) 'ab-algebra)))
          (declare (type ab-algebra rslt))

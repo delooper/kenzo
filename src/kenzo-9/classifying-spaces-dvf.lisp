@@ -338,14 +338,19 @@
 
 (DEFUN CLASSIFYING-SPACE-EFHM (smgr)
   (declare (type simplicial-group smgr))
-  (the reduction
+  (the (or reduction equivalence)
     (let ((rdct-BG-AG (g-cs-rdct smgr))
           (smgr-efhm (efhm smgr)))
       (declare (type reduction rdct-BG-AG)
                (type effective-homology smgr-efhm))
       (etypecase smgr-efhm
         (chain-complex rdct-BG-AG)
-        (reduction (cmps (bar smgr-efhm) rdct-BG-AG))))))
+        (reduction (cmps (bar smgr-efhm) rdct-BG-AG))
+        ;; for instance K(Z/m,1), see k-g-n.lisp
+        (equivalence (cmps (build-hmeq :lrdct (trivial-rdct (tcc rdct-BG-AG))
+                                       :rrdct rdct-BG-AG
+                                       :orgn `(classifying-space-efhm ,smgr))
+                           (bar smgr-efhm)))))))
 
 
 (DEFMETHOD SEARCH-EFHM (classifying-space (orgn (eql 'classifying-space)))
@@ -354,7 +359,6 @@
     (ab-simplicial-group
      (classifying-space-efhm (second (orgn classifying-space))))
     (chain-complex
-     (print (list :AAAAA))
      (classifying-space-efhm-2 (second (orgn classifying-space))))))
 
 #|

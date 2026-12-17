@@ -135,4 +135,5 @@
                                    (:file "tensor-products-test")
                                    (:file "various-test")
                                    (:file "whitehead-test")
+                                   (:file "k-g-n-test")
                                    ))))))

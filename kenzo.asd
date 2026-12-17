@@ -142,5 +142,6 @@
                        (:file "cs-twisted-products")
                        (:file "cl-space-efhm")
                        (:file "whitehead")
+                       (:file "k-g-n")
                        (:file "new-smith")
                        (:file "native")))))))
