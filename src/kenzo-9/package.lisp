@@ -540,6 +540,12 @@
            #:LINE-OP
            #:LINE-SWAP
            #:LIST-SMITH
+           #:LIST-SMITH-METRICAL
+           #:METRICAL-TERM
+           #:*SMITH-METHOD*
+           #:BEZOUT
+           #:LINE-COMB-5
+           #:COLUMN-COMB-5
            #:MINIMAL-REST-1
            #:MINIMAL-REST-2
            #:MINIMAL-TERM

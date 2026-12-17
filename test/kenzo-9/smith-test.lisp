@@ -374,3 +374,81 @@ s3-4-chml-clss s3-4-fibration s3-5 s3-5-chml-clss s3-5-fibration)
 (setf s3-6 (cat-9:fibration-total s3-5-fibration))
 (cat-9:homology s3-6 0 7)))
 |#
+
+
+;;; Smith form after Regina's Metrical algorithm (LIST-SMITH-METRICAL, the default
+;;; of SMITH)
+
+(test bezout
+      (dolist (ab '((12 18) (-12 18) (12 -18) (-12 -18) (7 0) (0 -5) (17 5) (1 1)
+                    (123456789012345678901234567890 987654321098765432109876543210)))
+        (multiple-value-bind (g u v) (cat-9:bezout (first ab) (second ab))
+          (is (= g (gcd (first ab) (second ab))))
+          (is (= g (+ (* u (first ab)) (* v (second ab)))))))
+      ;; a divisible entry is cleared by an elementary operation
+      (dolist (ab '((3 9) (-3 9) (3 -9) (1 -7)))
+        (multiple-value-bind (g u v) (cat-9:bezout (first ab) (second ab))
+          (is (= g (abs (first ab))))
+          (is (= u (signum (first ab))))
+          (is (= v 0)))))
+
+(defun smith-test-matrix (nl nc density range)
+  (let ((m (cat-9::creer-matrice nl nc)))
+    (dotimes (i nl m)
+      (cat-9:new-line m (1+ i)
+                      (loop for j from 1 to nc
+                            for v = (if (< (random 1.0) density)
+                                        (- (random (1+ (* 2 range))) range)
+                                        0)
+                            unless (zerop v) collect (list j v))))))
+
+(defun smith-test-check (a mtrx-list)
+  ;; -> true if A = P D Q^-1, P P^-1 = 1, Q Q^-1 = 1, D diagonal with positive
+  ;; entries each dividing the next; and the divisors greater than 1, and the rank
+  (destructuring-bind (p p-1 d q q-1) mtrx-list
+    (let ((ok t) (diag nil))
+      (do ((il 1 (1+ il)))
+          ((> il (cat-9::line-number d)))
+        (dolist (item (cat-9:extract-line d il))
+          (if (and (= (first item) il) (plusp (second item)))
+              (push (second item) diag)
+              (setf ok nil))))
+      (setf diag (nreverse diag))
+      (loop for (x y) on diag while y
+            unless (zerop (mod y x)) do (setf ok nil))
+      (values (and ok
+                   (cat-9:equal-matrix a (cat-9:mtrx-prdc p (cat-9:mtrx-prdc d q-1)))
+                   (cat-9:equal-matrix (cat-9:idnt-mtrx (cat-9::line-number p))
+                                       (cat-9:mtrx-prdc p p-1))
+                   (cat-9:equal-matrix (cat-9:idnt-mtrx (cat-9::line-number q))
+                                       (cat-9:mtrx-prdc q q-1)))
+              (remove 1 diag)
+              (length diag)))))
+
+(test list-smith-metrical
+      ;; random matrices up to 16 x 16 with entries up to 9: LIST-SMITH takes minutes
+      ;; on some of them; the divisors are checked against the sparse Smith form of
+      ;; the homology (MATRICE-DIVISORS)
+      (let ((cat-9:*smith-method* :metrical))
+        (dotimes (k 100)
+          (let* ((a (smith-test-matrix (1+ (random 16)) (1+ (random 16))
+                                       (+ 0.15 (random 0.6)) (1+ (random 9))))
+                 (ml (cat-9::smith (cat-9:copy-mtrx a))))
+            (multiple-value-bind (ok divisors rank) (smith-test-check a ml)
+              (is-true ok)
+              (multiple-value-bind (divisors2 rank2) (cat-9::matrice-divisors a)
+                (is (equal divisors2 divisors))
+                (is (= rank2 rank))))))))
+
+(test smith-methods
+      ;; both methods of SMITH give the same divisors, on small entries
+      (dotimes (k 30)
+        (let ((a (smith-test-matrix (1+ (random 8)) (1+ (random 8)) 0.5 2))
+              (results nil))
+          (dolist (method '(:metrical :kenzo))
+            (let ((cat-9:*smith-method* method))
+              (multiple-value-bind (ok divisors rank)
+                  (smith-test-check a (cat-9::smith (cat-9:copy-mtrx a)))
+                (is-true ok)
+                (push (list divisors rank) results))))
+          (is (equal (first results) (second results))))))

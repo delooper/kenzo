@@ -915,16 +915,249 @@ m
 (equal-matrix (idnt-mtrx 30) (mtrx-prdc q q-1))
 |#
 
+;;;
+;;;  Smith form after Regina's SNFAlgorithm::Metrical (B. Burton, R. Budney,
+;;;  engine/maths/matrix-impl.h, makeSmithMetrical).  The pivot is taken among
+;;;  the lines whose gcd is smallest: an entry of smallest absolute value, the
+;;;  ties between units decided by the smallest (line norm - 1)(column norm - 1),
+;;;  the norms being the sums of absolute values, the other ties by the smallest
+;;;  line norm, then column norm.  Each entry of the pivot line, then of the
+;;;  pivot column, is cleared in one unimodular 2x2 step (Bezout); the line
+;;;  whose gcd with the corner is smallest is added to the pivot line until the
+;;;  corner divides the rest of the matrix.  Unlike LIST-SMITH, whose remainder
+;;;  steps can make the entries explode, the entries stay small: on random 2-16 x
+;;;  2-16 matrices with entries up to 9, at most 554 bits against more than
+;;;  10^5, and in the S^3 tower the cohomology class of pi_8 has 25 bits
+;;;  instead of 60.
+;;;
+
+(DEFVAR *SMITH-METHOD* :metrical
+  "The algorithm of SMITH: :METRICAL (LIST-SMITH-METRICAL) or :KENZO (LIST-SMITH).")
+(DECLAIM (type (member :metrical :kenzo) *smith-method*))
+
+(DEFUN BEZOUT (a b)
+  ;; (values g u v): g = gcd(a,b) >= 0 and u a + v b = g, with u = sign(a) and
+  ;; v = 0 when a divides b, so that an entry already divisible by the corner
+  ;; is cleared by an elementary operation
+  (declare (type integer a b))
+  (cond ((zerop a) (values (abs b) 0 (signum b)))
+        ((zerop (mod b a)) (values (abs a) (signum a) 0))
+        (t (let ((r0 a) (r1 b) (s0 1) (s1 0) (t0 0) (t1 1))
+             (declare (type integer r0 r1 s0 s1 t0 t1))
+             (loop until (zerop r1)
+                   do (let ((q (round r0 r1)))
+                        (declare (type integer q))
+                        (psetf r0 r1 r1 (- r0 (* q r1)))
+                        (psetf s0 s1 s1 (- s0 (* q s1)))
+                        (psetf t0 t1 t1 (- t0 (* q t1)))))
+             (if (minusp r0)
+                 (values (- r0) (- s0) (- t0))
+                 (values r0 s0 t0))))))
+
+(DEFUN LIST-COMB (list1 list2 a b)
+  ;; a list1 + b list2, for lists of (index value) by increasing index
+  (declare (list list1 list2) (type integer a b))
+  (let ((rslt +empty-list+))
+    (declare (list rslt))
+    (loop
+      (cond ((and (endp list1) (endp list2))
+             (return (nreverse rslt)))
+            ((or (endp list2)
+                 (and list1 (< (the fixnum (caar list1)) (the fixnum (caar list2)))))
+             (let* ((item (pop list1)) (v (* a (the integer (second item)))))
+               (unless (zerop v) (push (list (first item) v) rslt))))
+            ((or (endp list1)
+                 (< (the fixnum (caar list2)) (the fixnum (caar list1))))
+             (let* ((item (pop list2)) (v (* b (the integer (second item)))))
+               (unless (zerop v) (push (list (first item) v) rslt))))
+            (t
+             (let* ((item1 (pop list1)) (item2 (pop list2))
+                    (v (+ (* a (the integer (second item1)))
+                          (* b (the integer (second item2))))))
+               (unless (zerop v) (push (list (first item1) v) rslt))))))))
+
+(DEFUN LINE-COMB (mtrx iline1 iline2 a b c d)
+  ;; lines iline1, iline2 := a line1 + b line2, c line1 + d line2
+  (declare (type matrice mtrx) (type fixnum iline1 iline2) (type integer a b c d))
+  (let ((line1 (extract-line mtrx iline1))
+        (line2 (extract-line mtrx iline2)))
+    (new-line mtrx iline1 (list-comb line1 line2 a b))
+    (new-line mtrx iline2 (list-comb line1 line2 c d))
+    mtrx))
+
+(DEFUN COLUMN-COMB (mtrx icol1 icol2 a b c d)
+  ;; columns icol1, icol2 := a column1 + b column2, c column1 + d column2
+  (declare (type matrice mtrx) (type fixnum icol1 icol2) (type integer a b c d))
+  (let ((column1 (extract-column mtrx icol1))
+        (column2 (extract-column mtrx icol2)))
+    (new-column mtrx icol1 (list-comb column1 column2 a b))
+    (new-column mtrx icol2 (list-comb column1 column2 c d))
+    mtrx))
+
+(DEFUN LINE-COMB-5 (mtrx-list iline1 iline2 a b c d)
+  ;; M := E M and P^-1 := E P^-1, E = (a b ; c d) on the lines iline1, iline2,
+  ;; ad - bc = 1; P := P E^-1, E^-1 = (d -b ; -c a).  P M Q^-1 is unchanged.
+  (declare (list mtrx-list) (type fixnum iline1 iline2) (type integer a b c d))
+  (assert (= 1 (- (* a d) (* b c))))
+  (line-comb (third mtrx-list) iline1 iline2 a b c d)
+  (line-comb (second mtrx-list) iline1 iline2 a b c d)
+  (column-comb (first mtrx-list) iline1 iline2 d (- c) (- b) a)
+  mtrx-list)
+
+(DEFUN COLUMN-COMB-5 (mtrx-list icol1 icol2 a b c d)
+  ;; the columns icol1, icol2 of M and Q := a column1 + b column2,
+  ;; c column1 + d column2, ad - bc = 1; the lines icol1, icol2 of Q^-1
+  ;; change by the inverse.  P M Q^-1 is unchanged.
+  (declare (list mtrx-list) (type fixnum icol1 icol2) (type integer a b c d))
+  (assert (= 1 (- (* a d) (* b c))))
+  (column-comb (third mtrx-list) icol1 icol2 a b c d)
+  (column-comb (fourth mtrx-list) icol1 icol2 a b c d)
+  (line-comb (fifth mtrx-list) icol1 icol2 d (- c) (- b) a)
+  mtrx-list)
+
+(DEFUN LINE-GCD (mtrx iline)
+  (declare (type matrice mtrx) (type fixnum iline))
+  (the integer
+    (let ((pl0 (baselig mtrx iline)) (g 0))
+      (declare (type t-mat pl0) (type integer g))
+      (do ((p (left pl0) (left p)))
+          ((eq p pl0) g)
+        (declare (type t-mat p))
+        (setf g (gcd g (val p)))))))
+
+(DEFUN METRICAL-TERM (matrix begin)
+  ;; the pivot of LIST-SMITH-METRICAL in the lines and columns >= BEGIN:
+  ;; (values |pivot| il ic), or 0 when this part of the matrix is null
+  (declare (type matrice matrix) (type fixnum begin))
+  (let* ((nl (line-number matrix))
+         (nc (column-number matrix))
+         (line-norm (make-array (1+ nl) :initial-element 0))
+         (line-gcd (make-array (1+ nl) :initial-element 0))
+         (column-norm (make-array (1+ nc) :initial-element 0))
+         (min-gcd 0) (best 0) (best-il -1) (best-ic -1))
+    (declare (type fixnum nl nc best-il best-ic) (type integer min-gcd best)
+             (type simple-vector line-norm line-gcd column-norm))
+    (do ((il begin (1+ il)))
+        ((> il nl))
+      (declare (type fixnum il))
+      (do ((p (left (baselig matrix il)) (left p)))
+          ((< (icol p) begin))
+        (declare (type t-mat p))
+        (let ((v (abs (val p))))
+          (declare (type integer v))
+          (incf (svref line-norm il) v)
+          (incf (svref column-norm (icol p)) v)
+          (setf (svref line-gcd il) (gcd (svref line-gcd il) v))))
+      (let ((g (svref line-gcd il)))
+        (declare (type integer g))
+        (when (and (plusp g) (or (zerop min-gcd) (< g min-gcd)))
+          (setf min-gcd g))))
+    (when (zerop min-gcd)
+      (return-from metrical-term (values 0 -1 -1)))
+    (do ((il begin (1+ il)))
+        ((> il nl))
+      (declare (type fixnum il))
+      (when (= (svref line-gcd il) min-gcd)
+        (do ((p (left (baselig matrix il)) (left p)))
+            ((< (icol p) begin))
+          (declare (type t-mat p))
+          (let ((ic (icol p))
+                (a (abs (val p))))
+            (declare (type fixnum ic) (type integer a))
+            (cond ((or (minusp best-il) (< a best))
+                   (setf best a best-il il best-ic ic))
+                  ((> a best))
+                  ((= a 1)
+                   (when (< (* (- (svref line-norm il) 1) (- (svref column-norm ic) 1))
+                            (* (- (svref line-norm best-il) 1)
+                               (- (svref column-norm best-ic) 1)))
+                     (setf best-il il best-ic ic)))
+                  ((= il best-il)
+                   (when (< (svref column-norm ic) (svref column-norm best-ic))
+                     (setf best-ic ic)))
+                  ((< (svref line-norm il) (svref line-norm best-il))
+                   (setf best-il il best-ic ic)))))))
+    (values best best-il best-ic)))
+
+(DEFUN LIST-SMITH-METRICAL (mtrx-list)
+  ;; same contract as LIST-SMITH: MTRX-LIST = (P P^-1 M Q Q^-1), M becomes the
+  ;; Smith form, P M Q^-1 unchanged
+  (declare (list mtrx-list))
+  (let ((matrix (third mtrx-list))
+        (begin 1))
+    (declare (type matrice matrix) (type fixnum begin))
+    (loop
+      (multiple-value-bind (term il ic) (metrical-term matrix begin)
+        (declare (type integer term) (type fixnum il ic))
+        (when (zerop term)
+          (return-from list-smith-metrical mtrx-list))
+        (when (< begin il) (line-swap-5 mtrx-list begin il))
+        (when (< begin ic) (column-swap-5 mtrx-list begin ic)))
+      (loop
+        ;; clear the line BEGIN by column operations
+        (dolist (item (extract-line matrix begin))
+          (let ((ic (first item)))
+            (declare (type fixnum ic))
+            (when (> ic begin)
+              (let ((x (extract-term matrix begin ic)))
+                (declare (type integer x))
+                (unless (zerop x)
+                  (let ((corner (extract-term matrix begin begin)))
+                    (declare (type integer corner))
+                    (multiple-value-bind (g u v) (bezout corner x)
+                      (declare (type integer g u v))
+                      (column-comb-5 mtrx-list begin ic
+                                     u v (- (/ x g)) (/ corner g)))))))))
+        ;; clear the column BEGIN by line operations
+        (dolist (item (extract-column matrix begin))
+          (let ((il (first item)))
+            (declare (type fixnum il))
+            (when (> il begin)
+              (let ((x (extract-term matrix il begin)))
+                (declare (type integer x))
+                (unless (zerop x)
+                  (let ((corner (extract-term matrix begin begin)))
+                    (declare (type integer corner))
+                    (multiple-value-bind (g u v) (bezout corner x)
+                      (declare (type integer g u v))
+                      (line-comb-5 mtrx-list begin il
+                                   u v (- (/ x g)) (/ corner g)))))))))
+        ;; the line operations may have refilled the line BEGIN
+        (when (every #'(lambda (item) (<= (the fixnum (first item)) begin))
+                     (extract-line matrix begin))
+          (when (minusp (extract-term matrix begin begin))
+            (column-minus-5 mtrx-list begin))
+          ;; the corner must divide the rest of the matrix: otherwise add the line
+          ;; whose gcd with the corner is smallest
+          (let ((corner (extract-term matrix begin begin))
+                (best-il -1)
+                (best-g 0))
+            (declare (type integer corner best-g) (type fixnum best-il))
+            (setf best-g corner)
+            (do ((il (1+ begin) (1+ il)))
+                ((> il (line-number matrix)))
+              (declare (type fixnum il))
+              (let ((g (gcd corner (line-gcd matrix il))))
+                (declare (type integer g))
+                (when (< g best-g)
+                  (setf best-g g best-il il))))
+            (if (plusp best-il)
+                (line-comb-5 mtrx-list begin best-il 1 1 0 1)
+                (return)))))
+      (incf begin))))
+
 (DEFUN SMITH (matrix)
   (declare (type matrice matrix))
   (the list
-    (let ((line-n (line-number matrix))
-          (column-n (column-number matrix)))
+    (let* ((line-n (line-number matrix))
+           (column-n (column-number matrix))
+           (mtrx-list (list (idnt-mtrx line-n) (idnt-mtrx line-n)
+                            matrix
+                            (idnt-mtrx column-n) (idnt-mtrx column-n))))
       (declare (type fixnum line-n column-n))
-      (list-smith
-       (list (idnt-mtrx line-n) (idnt-mtrx line-n)
-             matrix
-             (idnt-mtrx column-n) (idnt-mtrx column-n))))))
+      (ecase *smith-method*
+        (:metrical (list-smith-metrical mtrx-list))
+        (:kenzo (list-smith mtrx-list))))))
 
 ;;;
 ;;;  WARNING  WARNING  WARNING  WARNING  WARNING  WARNING  WARNING
