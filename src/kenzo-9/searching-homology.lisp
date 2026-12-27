@@ -34,14 +34,15 @@
 (DEFMETHOD SLOT-UNBOUND (class (chcm chain-complex) (slot-name (eql 'efhm)))
    (declare (ignore class))
    (the effective-homology
-     (let ((efhm (search-efhm chcm (first (orgn chcm)))))
-       (setf (efhm chcm)
-	     (or efhm
-		 (when (functionp (basis chcm))
-		       chcm)
-		 (error "I don't know how to determine ~
-                         the effective homology of:~@
-                         ~A (Origin: ~A)." chcm (orgn chcm)))))))
+     (let* ((efhm (search-efhm chcm (first (orgn chcm))))
+            (rslt (or efhm
+                      (when (functionp (basis chcm))
+                        chcm)
+                      (error "I don't know how to determine ~
+                              the effective homology of:~@
+                              ~A (Origin: ~A)." chcm (orgn chcm)))))
+       (development-check-hook chcm :efhm rslt)
+       (setf (efhm chcm) rslt))))
 
 #|
   (cat-init)

@@ -36,6 +36,19 @@
           (cat-9:? d3 2 (cat-9::make-delta :cdr 13)))))
 
 
+(test soft-delta-basis
+      ;; The simplices SOFT-DELTA lists are those of DELTA, with the same masks,
+      ;; and its face function works on them.
+      (cat-9:cat-init)
+      (let ((d3 (cat-9:soft-delta 3)))
+        (dotimes (dmns 4)
+          (is (equal (sort (copy-list (cat-9:basis (cat-9:delta 3) dmns)) #'<)
+                     (sort (mapcar #'cat-9::delta-cdr (cat-9:basis d3 dmns)) #'<))))
+        ;; d_0 of the 1-simplex 01 is the vertex 1, of mask 2
+        (let ((edge (find 3 (cat-9:basis d3 1) :key #'cat-9::delta-cdr)))
+          (is (= 2 (cat-9::delta-cdr (cat-9:gmsm (cat-9:face d3 0 1 edge))))))))
+
+
 (test delta-dgnl
       (is (cat-9:cmbn-non-zero-p (cat-9:delta-dgnl 3 15)))
       (is (cat-9:cmbn-non-zero-p (cat-9:delta-dgnl 3 170)))

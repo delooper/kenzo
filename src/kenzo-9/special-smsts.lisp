@@ -368,6 +368,7 @@
       (let ((rslt (build-smst
                      :cmpr #'s-cmpr
                      :basis (sphere-wedge-basis dmns-list)
+                     :bspn '*
                      :face #'sphere-wedge-face
                      :intr-bndr #'zero-intr-dffr
                      :bndr-strt :cmbn
@@ -457,6 +458,7 @@
       (build-smst
          :cmpr #'moore-cmpr
          :basis (moore-basis dmns)
+         :bspn '*
          :face (moore-face pii dmns)
          :intr-bndr (moore-intr-bndr pii dmns)
          :bndr-strt :cmbn

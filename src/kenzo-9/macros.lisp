@@ -156,6 +156,12 @@
       `(do-control ,cmpr ,cmbn)
       nil))
 
+;; The development checks of a new OBJECT (checks.lisp), only when
+;; *DEVELOPMENT-CHECKS* is true.
+(DEFMACRO DEVELOPMENT-CHECK-HOOK (object &rest args)
+  `(when (and *development-checks* (fboundp 'development-check-new))
+     (funcall 'development-check-new ,object ,@args)))
+
 (DEFVAR *WRONG-CMBN*)
 
 

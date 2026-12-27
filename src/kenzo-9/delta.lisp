@@ -230,7 +230,8 @@
                   (gmsm (mask (1+ n)) (1- gmsm)))
                  ((zerop count) rslt)
                 (when (= (logcount gmsm) dmns)
-                   (push (d gmsm) rslt)
+                   ;; the simplex of mask GMSM; (d gmsm) would be the vertex GMSM
+                   (push (make-delta :cdr gmsm) rslt)
                    (decf count)))))
       (the basis #'rslt)))
 

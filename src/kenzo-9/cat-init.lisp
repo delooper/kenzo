@@ -85,6 +85,21 @@
 (DEFVAR *CMBN-CONTROL*)
 (SETF *CMBN-CONTROL* NIL)
 
+;; When true *at run time*, every new chain complex, simplicial set, reduction,
+;; equivalence and Whitehead class is checked on a sample of its generators
+;; (checks.lisp): generators of degrees 0 to *CHECK-DEGREE*, at most
+;; *CHECK-SAMPLE* of them in each degree.  NIL by default; the environment
+;; variable KENZO_CHECKS=1 sets it when Kenzo is loaded.
+(DEFVAR *DEVELOPMENT-CHECKS*
+  (let ((value (and (find-package "UIOP")
+                    (funcall (intern "GETENV" "UIOP") "KENZO_CHECKS"))))
+    (if (and value (string/= value "") (string/= value "0")) t nil)))
+(DEFVAR *CHECK-DEGREE* 4)
+(DEFVAR *CHECK-SAMPLE* 12)
+;; The basis of a degree is listed for the checks only if the degree below has
+;; at most this many generators.
+(DEFVAR *CHECK-BASIS-LIMIT* 2000)
+
 #|
 (DEFUN COMPILE-FILES ()
   (format t "~%*CMBN-CONTROL*  = ~A~2%" *cmbn-control*)

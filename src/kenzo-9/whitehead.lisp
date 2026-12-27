@@ -63,6 +63,7 @@
    (type simplicial-set smst)
    (type fixnum n)
    (type morphism chml-clss))
+  (development-check-hook chml-clss :class smst 0)
   (the fibration
        (build-smmr
         :sorc smst :trgt (k-z (1- n)) :degr -1
@@ -126,6 +127,7 @@
    (type simplicial-set smst)
    (type fixnum n)
    (type morphism chml-clss))
+  (development-check-hook chml-clss :class smst 2)
   (the fibration
        (build-smmr
         :sorc smst :trgt (k-z2 (1- n)) :degr -1

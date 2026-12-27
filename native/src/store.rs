@@ -36,11 +36,15 @@ pub struct Arena<T: Copy + Default> {
     /// the chunks in use, the last one up to pos
     used: usize,
     pos: usize,
+    /// the chunks given back by `free_before`, the first ones, and those
+    /// which are empty now
+    freed: usize,
+    empty: usize,
 }
 
 impl<T: Copy + Default> Arena<T> {
     pub fn new() -> Self {
-        Arena { chunks: Vec::new(), used: 0, pos: CHUNK }
+        Arena { chunks: Vec::new(), used: 0, pos: CHUNK, freed: 0, empty: 0 }
     }
     /// `s` must be shorter than a chunk.
     pub fn push(&mut self, s: &[T]) -> u32 {
@@ -49,6 +53,9 @@ impl<T: Copy + Default> Arena<T> {
             assert!(self.used < 1 << (32 - CHUNK_BITS), "arena full");
             if self.used == self.chunks.len() {
                 self.chunks.push(ManuallyDrop::new(table(CHUNK).into_boxed_slice()));
+            } else if self.chunks[self.used].is_empty() {
+                self.chunks[self.used] = ManuallyDrop::new(table(CHUNK).into_boxed_slice());
+                self.empty -= 1;
             }
             self.used += 1;
             self.pos = 0;
@@ -74,7 +81,21 @@ impl<T: Copy + Default> Arena<T> {
         unsafe { std::slice::from_raw_parts(c.as_ptr().add(i), len) }
     }
     pub fn bytes(&self) -> usize {
-        self.chunks.len() * CHUNK * std::mem::size_of::<T>()
+        (self.chunks.len() - self.empty) * CHUNK * std::mem::size_of::<T>()
+    }
+    /// Gives back the memory of the chunks before the one of `at`, which are
+    /// not read anymore: see `Gens::copy_live`.
+    pub fn free_before(&mut self, at: u32) {
+        let c = (at >> CHUNK_BITS) as usize;
+        while self.freed < c {
+            let k = self.freed;
+            if !self.chunks[k].is_empty() {
+                unsafe { ManuallyDrop::drop(&mut self.chunks[k]) };
+                self.chunks[k] = ManuallyDrop::new(Vec::new().into_boxed_slice());
+                self.empty += 1;
+            }
+            self.freed += 1;
+        }
     }
 }
 
@@ -94,6 +115,17 @@ pub const TNPR: u32 = 3; //  degree1, generator1, degree2, generator2
 pub const ALLP: u32 = 4; //  (degree, generator)*
 
 pub type Gen = u32;
+
+/// The generators in the words of a generator of this kind are the words of
+/// odd index, with two exceptions: here is the first one, see `Gens::copy`.
+#[inline(always)]
+pub fn first_gen(kind: u32, w: &[u32]) -> usize {
+    match kind {
+        crate::towers::ZBAR => w.len(),
+        crate::towers::TAGGED if w[0] == 0 => 2,
+        _ => 1,
+    }
+}
 
 #[inline(always)]
 fn hash(kind: u32, w: &[u32]) -> u32 {
@@ -127,6 +159,34 @@ impl Gens {
     }
     pub fn bytes(&self) -> usize {
         self.data.bytes() + 4 * (self.at.capacity() + self.hashes.capacity() + self.index.len())
+    }
+    /// The memory the next growth of the index will take while the old one is
+    /// still there, once it is near (the index is more than 3/8 full; it grows at
+    /// half), else 0: a bound on the memory must count it before it comes.
+    pub fn growth_reserve(&self) -> usize {
+        if 8 * self.at.len() > 3 * self.index.len() { 8 * self.index.len() } else { 0 }
+    }
+    /// An index for n generators at least, made at once, and at most 3/8 full, so
+    /// that its next growth is not near (see `growth_reserve`).
+    fn reserve_index(&mut self, n: usize) {
+        let mut size = (2 * n + 2).next_power_of_two().max(1024);
+        if 8 * n > 3 * size {
+            size *= 2;
+        }
+        if size > self.index.len() {
+            let mask = size - 1;
+            let mut index = table::<u32>(size);
+            for (g, &h) in self.hashes.iter().enumerate() {
+                let mut i = h as usize & mask;
+                while index[i] != 0 {
+                    i = (i + 1) & mask;
+                }
+                index[i] = g as u32 + 1;
+            }
+            self.index = index;
+        }
+        self.at.reserve(n.saturating_sub(self.at.len()));
+        self.hashes.reserve(n.saturating_sub(self.hashes.len()));
     }
     #[inline(always)]
     pub fn words(&self, g: Gen) -> (u32, &'static [u32]) {
@@ -180,16 +240,35 @@ impl Gens {
         let mut long = Vec::new();
         let v = if w.len() <= 64 { &mut buf[..w.len()] } else { long.resize(w.len(), 0); &mut long[..] };
         v.copy_from_slice(w);
-        // the generators are the words of odd index, with two exceptions
-        let start = match kind {
-            crate::towers::ZBAR => w.len(),
-            crate::towers::TAGGED if w[0] == 0 => 2,
-            _ => 1,
-        };
-        for x in v.iter_mut().skip(start).step_by(2) {
+        for x in v.iter_mut().skip(first_gen(kind, w)).step_by(2) {
             *x = self.copy(from, *x);
         }
         self.intern(kind, v)
+    }
+    /// The generators of `old` which `live` keeps, copied into this new store
+    /// in their order, so that they get the numbers `live.get` gives (the parts
+    /// of a generator come before it).  The memory of `old` is given back as the
+    /// copy goes: the new store and the old one do not take twice the memory.
+    pub fn copy_live(&mut self, mut old: Gens, live: &Live) {
+        old.index = Vec::new();
+        old.hashes = Vec::new();
+        // the index made once: growing it by doubling would take three times its memory
+        self.reserve_index(live.gens);
+        let mut buf: Vec<u32> = Vec::with_capacity(64);
+        for g in 0..old.len() as Gen {
+            if !live.has(g) {
+                continue;
+            }
+            old.data.free_before(old.at[g as usize]);
+            let (kind, w) = old.words(g);
+            buf.clear();
+            buf.extend_from_slice(w);
+            for x in buf.iter_mut().skip(first_gen(kind, w)).step_by(2) {
+                *x = live.get(*x);
+            }
+            let n = self.intern(kind, &buf);
+            assert_eq!(n, live.get(g), "the generators kept keep their order");
+        }
     }
     pub fn intern(&mut self, kind: u32, w: &[u32]) -> Gen {
         debug_assert!(kind != BASE);
@@ -234,6 +313,83 @@ impl Gens {
             self.index = index;
         }
         g
+    }
+}
+
+/// The generators of a store which a compaction keeps, see `Core::compact`: a
+/// bit for each.  After `finish`, a generator kept gets as new number the
+/// number of those kept before it, which `Gens::copy_live` gives it.
+#[derive(Clone)]
+pub struct Live {
+    bits: Vec<u64>,
+    before: Vec<u32>,
+    /// the generators marked and their words, for `bytes`
+    pub gens: usize,
+    words: usize,
+}
+
+impl Live {
+    pub fn new(n: usize) -> Self {
+        Live { bits: vec![0; n.div_ceil(64)], before: Vec::new(), gens: 0, words: 0 }
+    }
+    #[inline(always)]
+    pub fn has(&self, g: Gen) -> bool {
+        self.bits[g as usize >> 6] >> (g & 63) & 1 == 1
+    }
+    /// Marks g and its parts.
+    pub fn mark(&mut self, gens: &Gens, g: Gen) {
+        if g >= BASES || self.has(g) {
+            return;
+        }
+        self.bits[g as usize >> 6] |= 1 << (g & 63);
+        let (kind, w) = gens.words(g);
+        self.gens += 1;
+        self.words += 1 + w.len();
+        for &x in w.iter().skip(first_gen(kind, w)).step_by(2) {
+            self.mark(gens, x);
+        }
+    }
+    /// The memory the generators marked take in a store, about: their words,
+    /// and their places in `at`, `hashes` and `index`, which grow by doubling.
+    pub fn bytes(&self) -> usize {
+        4 * self.words + 16 * self.gens.next_power_of_two()
+    }
+    pub fn finish(&mut self) {
+        let mut n = 0u32;
+        self.before = self.bits.iter().map(|&b| {
+            let r = n;
+            n += b.count_ones();
+            r
+        }).collect();
+    }
+    /// The new number of a generator kept.
+    #[inline(always)]
+    pub fn get(&self, g: Gen) -> Gen {
+        if g >= BASES {
+            return g;
+        }
+        assert!(self.has(g), "a generator which is not kept");
+        let i = g as usize >> 6;
+        self.before[i] + (self.bits[i] & ((1u64 << (g & 63)) - 1)).count_ones()
+    }
+}
+
+/// The resident memory of the process, in bytes (0 if unknown).
+pub fn rss() -> usize {
+    std::fs::read_to_string("/proc/self/statm").ok()
+        .and_then(|s| s.split_whitespace().nth(1).and_then(|x| x.parse::<usize>().ok()))
+        .map_or(0, |pages| pages * 4096)
+}
+
+/// Gives back to the system the memory freed in the meantime: the allocator keeps
+/// it otherwise, and the process seems to use it still.
+pub fn trim_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        malloc_trim(0);
     }
 }
 
@@ -283,6 +439,13 @@ pub fn normalize(v: &mut Vec<Term>) {
 pub struct Cache {
     slots: Vec<Slot>,
     count: usize,
+    /// See `Core::stored`: the results asked for again and the results stored
+    /// since the last decision, and whether the storing has been stopped.
+    pub hits: u64,
+    pub misses: u64,
+    pub off: bool,
+    /// The results asked for again since the creation: see `Core::compact`.
+    pub total_hits: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -304,7 +467,7 @@ fn spread(g: u32) -> usize {
 
 impl Cache {
     pub fn new() -> Self {
-        Cache { slots: vec![Slot::default(); 16], count: 0 }
+        Cache { slots: vec![Slot::default(); 16], count: 0, hits: 0, misses: 0, off: false, total_hits: 0 }
     }
     pub fn len(&self) -> usize {
         self.count
@@ -314,6 +477,26 @@ impl Cache {
             self.slots.fill(Slot::default());
             self.count = 0;
         }
+        (self.hits, self.misses, self.off, self.total_hits) = (0, 0, false, 0);
+    }
+    /// The stored results, as `get` gives them.
+    pub fn entries<'a>(&'a self, r: &'a Results) -> impl Iterator<Item = (Gen, Found)> + 'a {
+        self.slots.iter().filter(|s| s.key != 0).map(move |s| {
+            (s.key - 1, if s.b & 1 == 1 {
+                Found::One(Term { g: s.a, c: s.b as i32 >> 1 })
+            } else if s.b == 0 {
+                Found::Many(&[])
+            } else {
+                Found::Many(r.get(s.a, s.b >> 1))
+            })
+        })
+    }
+    /// Stores nothing more, and gives back the memory of the slots; the
+    /// results already in `Results` stay there.
+    pub fn stop(&mut self) {
+        self.slots = vec![Slot::default(); 16];
+        self.count = 0;
+        self.off = true;
     }
     pub fn bytes(&self) -> usize {
         self.slots.len() * std::mem::size_of::<Slot>()
@@ -340,6 +523,9 @@ impl Cache {
         }
     }
     pub fn put(&mut self, g: Gen, v: &[Term], r: &mut Results) {
+        if self.off {
+            return;
+        }
         if 3 * (self.count + 1) > 2 * self.slots.len() {
             let old = std::mem::take(&mut self.slots);
             self.slots = table(2 * old.len());

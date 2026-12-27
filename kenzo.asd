@@ -144,4 +144,6 @@
                        (:file "whitehead")
                        (:file "k-g-n")
                        (:file "new-smith")
-                       (:file "native")))))))
+                       (:file "p-local")
+                       (:file "native")
+                       (:file "checks")))))))

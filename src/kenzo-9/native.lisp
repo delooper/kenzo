@@ -50,6 +50,34 @@
 (DEFVAR *NATIVE-LIBRARY* nil)
 ;; NIL = not yet tried, :MISSING, or the pathname of the loaded library
 
+(DEFVAR *NATIVE-MEMORY* :auto)
+;; The memory the native cores may use together, in bytes.  When it is exceeded,
+;; between two boundaries, the cores used least recently are released, then the
+;; current one is compacted, see *NATIVE-COMPACT*, or starts again, empty, and
+;; computes again what it needs.  NIL = no limit, :AUTO = 40% of the physical
+;; memory.
+
+(DEFVAR *NATIVE-COMPACT* '(2 1/3))
+;; (r s): when the current core exceeds *NATIVE-MEMORY*, it keeps the results of
+;; the morphisms whose results were asked for again r times each at least, on
+;; average, the best first, with the generators they need, until they use the
+;; fraction s of the memory allowed (of its own memory if there is no limit),
+;; and forgets everything else.  If what is kept still uses more than half of
+;; the memory allowed, the core starts again empty.  NIL = it always starts
+;; again empty.
+
+(DEFVAR *NATIVE-BOUND* nil)
+;; The memory, in bytes, a native core of a Whitehead tower may use inside one
+;; boundary: when it is exceeded the core is compacted there, as between two
+;; boundaries with *NATIVE-COMPACT*, and the computation goes on with the
+;; combinations it was working on.  The next compaction comes when the memory
+;; exceeds the bound again, and half the bound above what was kept.  NIL = no
+;; bound, T = *NATIVE-MEMORY*.  Without towers the cores are not bounded this
+;; way.
+
+(DEFVAR *NATIVE-BOUND-INTERVAL* 256)
+;; the generators computed between two checks of *NATIVE-BOUND*
+
 (DEFUN NATIVE-LIBRARY-PATHNAME ()
   (merge-pathnames
    #+darwin "native/target/release/libkenzo_native.dylib"
@@ -87,7 +115,10 @@
 
 (DEFUN NATIVE-RELEASE (&optional chcm)
   ;; gives back the memory used by the native core for chcm, or for every chain
-  ;; complex.  Nothing is lost but time if they are needed again.
+  ;; complex, with the boundaries kept by MAP-BNDR.  Nothing is lost but time if
+  ;; they are needed again.
+  (unless chcm
+    (setf *bndr-memo* nil))
   (loop for key in (if chcm
                        (list chcm)
                      (loop for key being the hash-keys of *native-cores* collect key))
@@ -96,6 +127,29 @@
          #+(and sbcl 64-bit)
          (when (typep core 'native-core) (free-native core)))
   (values))
+
+(DEFVAR *NATIVE-PHYSICAL-MEMORY* nil)
+;; NIL = not yet read, :UNKNOWN, or the number of bytes
+
+(DEFUN NATIVE-MEMORY-LIMIT ()
+  ;; *NATIVE-MEMORY* in bytes, or NIL
+  (let ((limit *native-memory*))
+    (if (eq limit :auto)
+        (let ((physical
+               (or *native-physical-memory*
+                   (setf *native-physical-memory*
+                     (or (ignore-errors
+                          (with-open-file (stream "/proc/meminfo" :if-does-not-exist nil)
+                            (when stream
+                              (loop for line = (read-line stream nil)
+                                    while line
+                                    when (and (> (length line) 9)
+                                              (string= "MemTotal:" line :end2 9))
+                                      return (* 1024 (parse-integer line :start 9
+                                                                    :junk-allowed t))))))
+                         :unknown)))))
+          (and (integerp physical) (floor (* 2 physical) 5)))
+      limit)))
 
 ;; the algebra CIRCLE and the chain complex Z-CHCM are not simplicial sets, but
 ;; their generators are written as simplices of these spaces, see towers.rs.
@@ -120,7 +174,11 @@
   ;; native number of a leaf -> vector, per dimension, of vectors of simplices
   (leaves (make-hash-table))
   ;; the highest dimension of the tables of simplices
-  (dmns 0 :type fixnum))
+  (dmns 0 :type fixnum)
+  ;; when it was used last, see NATIVE-LIMIT-MEMORY
+  (used 0 :type fixnum)
+  ;; the bound given to the library, see NATIVE-SET-BOUND
+  (bound nil))
 
 (DEFMACRO NATIVE-CALL (name type &rest args)
   ;; args = list of (type value)
@@ -617,12 +675,93 @@
       (native-read-cmbn core (+ degr (degr mrph)) (cmpr (trgt mrph))))))
 
 (DEFUN NATIVE-STATISTICS (core)
-  (let ((data (make-array 3 :element-type '(signed-byte 64))))
+  ;; :BYTES = the memory of the results and of the generators,
+  ;; :MEMORY = the memory of all the tables of the core
+  (let ((data (make-array 4 :element-type '(signed-byte 64) :initial-element 0)))
     (sb-sys:with-pinned-objects (data)
       (native-call "kz_statistics" sb-alien:long
                    (sb-sys:system-area-pointer (nc-handle core))
                    (sb-sys:system-area-pointer (sb-sys:vector-sap data))))
-    (list :results (aref data 0) :generators (aref data 1) :bytes (aref data 2))))
+    (list :results (aref data 0) :generators (aref data 1) :bytes (aref data 2)
+          :memory (aref data 3))))
+
+(DEFVAR *NATIVE-CLOCK* 0)
+(DECLAIM (type fixnum *native-clock*))
+;; for the order of use of the cores
+
+(DEFVAR *NATIVE-MEMORY-CHECKED* 0)
+;; the internal real time of the last check of NATIVE-LIMIT-MEMORY
+
+(DEFVAR *NATIVE-MEMORY-INTERVAL* 1/2)
+;; the seconds between two checks of NATIVE-LIMIT-MEMORY at least
+
+(DEFUN NATIVE-LIMIT-MEMORY (chcm)
+  ;; before a boundary of chcm: the cores used least recently are released while
+  ;; the memory of the cores exceeds *NATIVE-MEMORY*, the core of chcm at last.
+  ;; Twice a second at most, see *NATIVE-MEMORY-INTERVAL*: a boundary of a small
+  ;; complex is much faster than the statistics of the cores.
+  (let ((limit (native-memory-limit))
+        (now (get-internal-real-time)))
+    (when (and limit
+               (>= (- now *native-memory-checked*)
+                   (* *native-memory-interval* internal-time-units-per-second)))
+      (setf *native-memory-checked* now)
+      (let* ((cores (loop for key being the hash-keys of *native-cores*
+                            using (hash-value core)
+                          when (typep core 'native-core)
+                            collect (list (if (eq key chcm) most-positive-fixnum (nc-used core))
+                                          key
+                                          (getf (native-statistics core) :memory))))
+             (total (reduce #'+ cores :key #'third)))
+        (when (> total limit)
+          (dolist (entry (sort cores #'< :key #'first))
+            (when (<= total limit)
+              (return))
+            (destructuring-bind (used key memory) entry
+              (declare (ignore used))
+              (let ((after (and (eq key chcm) *native-compact*
+                                (native-compact (gethash key *native-cores*)))))
+                (when (and after (> after (floor limit 2)))
+                  (setf after nil))
+                (when *native-verbose*
+                  (format t "~&;; The native cores use ~,1F GB: ~:[a core of ~,1F GB is released~;~
+                             the current one (~,1F GB) ~:[starts again~;keeps ~,1F GB~]~].~%"
+                    (/ total (expt 2.0 30)) (eq key chcm) (/ memory (expt 2.0 30))
+                    after (and after (/ after (expt 2.0 30))))
+                  (finish-output))
+                (decf total (- memory (or after 0)))
+                (unless after
+                  (native-release key))))))))))
+
+(DEFUN NATIVE-SET-BOUND (core)
+  ;; see *NATIVE-BOUND*; the library is called only if the bound changes
+  (let ((bound (if (eq *native-bound* t) (native-memory-limit) *native-bound*)))
+    (unless (eql bound (nc-bound core))
+      (destructuring-bind (ratio share) (or *native-compact* '(0 0))
+        (native-call "kz_bound" sb-alien:long
+                     (sb-sys:system-area-pointer (nc-handle core))
+                     (sb-alien:long (or bound 0))
+                     (sb-alien:long (round (* 100 ratio)))
+                     (sb-alien:long (floor (* share (or bound 0))))
+                     (sb-alien:long *native-bound-interval*)))
+      (setf (nc-bound core) bound))))
+
+(DEFUN NATIVE-COMPACTIONS (core)
+  ;; the compactions of the core inside a boundary, see *NATIVE-BOUND*
+  (native-call "kz_compactions" sb-alien:long
+               (sb-sys:system-area-pointer (nc-handle core))))
+
+(DEFUN NATIVE-COMPACT (core)
+  ;; see *NATIVE-COMPACT*: -> the memory of the core afterwards, or NIL if the
+  ;; library could not do it
+  (destructuring-bind (ratio share) *native-compact*
+    (and (>= (native-call "kz_compact" sb-alien:long
+                          (sb-sys:system-area-pointer (nc-handle core))
+                          (sb-alien:long (round (* 100 ratio)))
+                          (sb-alien:long (floor (* share (or (native-memory-limit)
+                                                             (getf (native-statistics core) :memory))))))
+             0)
+         (getf (native-statistics core) :memory))))
 
 ;;;
 ;;; The interface with CHCM-MAT.
@@ -630,6 +769,7 @@
 
 (DEFUN NATIVE-CORE (chcm degr)
   ;; the same core is used again for the next degrees, its results too
+  (native-limit-memory chcm)
   (let ((core (gethash chcm *native-cores*)))
     (unless (and (typep core 'native-core)
                  (<= (+ degr 4) (nc-dmns core)))
@@ -639,6 +779,8 @@
       (setf (gethash chcm *native-cores*) core)
       (when *native-verbose*
         (format t "~&;; Using the native core.~%")))
+    (setf (nc-used core) (incf *native-clock*))
+    (native-set-bound core)
     core))
 
 ;;;

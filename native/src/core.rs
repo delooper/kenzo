@@ -4,10 +4,25 @@
 
 use crate::dgop::*;
 use crate::store::*;
-use crate::towers::{CIRCLE, PERIODIC, TOp, TSpace, Twist};
+use crate::towers::{CIRCLE, PERIODIC, TAGGED, TOp, TSpace, Twist};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
+
+/// Before an insertion into a table of results which are computed again at will
+/// (the faces, the twisting operators, the coproducts, `zm_h`): if it is full and
+/// its growth would allocate more than `limit` bytes, it is emptied instead.  A
+/// hash table grows to twice its buckets while the old ones are still there: in
+/// the stage of pi_9(S^3), the faces grew to 9 GB, and their next growth would
+/// have taken 18 GB more at once, past the cap of the run.
+pub(crate) fn room<K, V, H>(m: &mut HashMap<K, V, H>, limit: usize) {
+    if limit < usize::MAX && m.capacity() > 0 && m.len() >= m.capacity() {
+        let buckets = (m.capacity() * 8 / 7 + 1).next_power_of_two();
+        if 2 * buckets * (std::mem::size_of::<(K, V)>() + 1) > limit {
+            m.clear();
+        }
+    }
+}
 
 pub type Sp = usize;
 pub type Mr = usize;
@@ -133,6 +148,63 @@ pub struct Core {
     /// Whether the twisting cochains are compared with the direct computation
     /// (environment variable KENZO_NATIVE_CHECK)
     pub(crate) check: bool,
+    /// Whether the storing of results stops for the morphisms whose results
+    /// are seldom asked for again, see `stored` (environment variable
+    /// KENZO_NATIVE_STORE_ALL = no), and the first window of the decisions,
+    /// 2^16 stored results (KENZO_NATIVE_STORE_WINDOW = another power of 2,
+    /// for the tests); the storing stops when fewer than one result in `ratio`
+    /// is asked for again (KENZO_NATIVE_STORE_RATIO, default 4); each stop
+    /// is written on the standard error if KENZO_NATIVE_STORE_LOG is set.
+    adaptive: bool,
+    window: u64,
+    ratio: u64,
+    store_log: bool,
+    /// The bound on the memory of the core inside a computation (`kz_bound`,
+    /// 0 = none), see `cmb_bounded`: above `bound` bytes, checked after every
+    /// `bound_every` generators, the core is compacted, `compact(bound_ratio,
+    /// bound_keep)`.
+    bound: usize,
+    bound_keep: usize,
+    bound_ratio: f64,
+    bound_every: u64,
+    ticks: u64,
+    other_cache: usize,
+    /// After a compaction inside a computation: the next one when the memory
+    /// exceeds this too, half the bound above what was kept.
+    bound_floor: usize,
+    /// For KENZO_NATIVE_BOUND_VERBOSE: when the memory was last reported.
+    bound_report: Option<std::time::Instant>,
+    /// The generators prepared at a time by `bterms` (KENZO_NATIVE_BOUND_CHUNK, 4096).
+    bound_chunk: usize,
+    /// The inner images of the compositions being computed by `cmb_bounded`:
+    /// (root, outer morphism, its degree, coefficient, root of its image).  See
+    /// `flush_check`.
+    flushable: Vec<(usize, Mr, u32, i32, usize)>,
+    /// Their size in terms before they are given to the outer morphism, 0 for
+    /// never (KENZO_NATIVE_FLUSH_TERMS, or the bound divided by 256).
+    flush_terms: usize,
+    /// The inner images so given.
+    pub flushes: u64,
+    /// For a compaction inside a computation: the memory the class tables may
+    /// bring what is kept to, or they are left out (usize::MAX: no limit).
+    class_limit: usize,
+    /// The compactions which so left them out.
+    pub class_drops: u64,
+    /// The memory a table of results computed again at will may grow to, see
+    /// `room` (an eighth of the bound; usize::MAX: no limit).
+    pub(crate) memo_limit: usize,
+    /// The combinations of the computation in progress of `cmb_bounded`, which
+    /// a compaction translates.
+    roots: Vec<Vec<Term>>,
+    /// For each of `roots`: the morphism, the degree and what the combination
+    /// is, for the reports of the compactions (KENZO_NATIVE_BOUND_VERBOSE: 1,
+    /// the largest combinations; 2, all of them).
+    root_tags: Vec<(Mr, u32, &'static str)>,
+    bound_verbose: u32,
+    /// What the last compaction kept, step by step: (step, generators, bytes).
+    compact_steps: Vec<(&'static str, usize, usize)>,
+    /// The compactions made inside a computation.
+    pub inner_compactions: u64,
     /// The number of threads, and whether the regions needed by the current
     /// computation are already done.
     pub threads: usize,
@@ -223,6 +295,21 @@ impl Core {
             numbers: Default::default(), class_numbers: Default::default(), class_faces: Vec::new(), cochains: Default::default(),
             gens, null_loop, null_allp, zm_h: HashMap::new(),
             gr: Arc::new(Graph::default()), works: Vec::new(), export: Gens::new(), is_work: false, check: std::env::var_os("KENZO_NATIVE_CHECK").is_some(),
+            adaptive: std::env::var_os("KENZO_NATIVE_STORE_ALL").is_none(),
+            window: 1 << std::env::var("KENZO_NATIVE_STORE_WINDOW").ok()
+                .and_then(|s| s.parse::<u32>().ok()).unwrap_or(16).min(40),
+            ratio: std::env::var("KENZO_NATIVE_STORE_RATIO").ok()
+                .and_then(|s| s.parse::<u64>().ok()).unwrap_or(4).max(1),
+            store_log: std::env::var_os("KENZO_NATIVE_STORE_LOG").is_some(),
+            bound: 0, bound_keep: 0, bound_ratio: 0.0, bound_every: 256, ticks: 0, other_cache: 0, bound_floor: 0,
+            bound_report: None,
+            bound_chunk: std::env::var("KENZO_NATIVE_BOUND_CHUNK").ok().and_then(|s| s.parse().ok())
+                .filter(|&n: &usize| n > 0).unwrap_or(1 << 12),
+            flushable: Vec::new(), flush_terms: 0, flushes: 0, class_limit: usize::MAX, class_drops: 0,
+            memo_limit: usize::MAX,
+            roots: Vec::new(), root_tags: Vec::new(), compact_steps: Vec::new(),
+            bound_verbose: std::env::var("KENZO_NATIVE_BOUND_VERBOSE").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+            inner_compactions: 0,
             threads: 1, ready: false, projections: Vec::new(), letters: Vec::new(), coproducts: HashMap::new(),
             caches: Vec::new(),
             results: Results::new(), vecs: Vec::new(), words: Vec::new(),
@@ -996,6 +1083,7 @@ impl Core {
         };
         self.give(v);
         self.give(pairs);
+        room(&mut self.coproducts, self.memo_limit);
         self.coproducts.insert((m, s), r.clone());
         r
     }
@@ -1081,14 +1169,260 @@ impl Core {
         self.gr.nodes.len()
     }
 
-    /// results, generators, bytes
-    pub fn statistics(&self) -> [u64; 3] {
+    /// Keeps the stored results of the morphisms whose results were asked for
+    /// again most often, with the generators they need, and forgets everything
+    /// else: a core which starts again empty must compute again the results that
+    /// all the boundaries share (in the stage of pi_9(S^3), two morphisms out of
+    /// some hundreds got 80% of the requests), and one boundary may then need more
+    /// memory than the limit.  The morphisms whose results were asked for again
+    /// `min_ratio` times each at least, on average, are kept, the best first,
+    /// until the new tables use `max_bytes` (the last one may be kept in part).
+    /// The generators get new numbers; those of the graph are translated.
+    /// -> the number of kept results.
+    pub fn compact(&mut self, min_ratio: f64, max_bytes: usize) -> usize {
+        // the tables of generators of the old store, which are not kept
+        self.works.clear();
+        self.faces = Default::default();
+        self.twists = Default::default();
+        // the values of the classes of the towers on simplices, their class numbers
+        // and twisting cochains: their computations go through the reductions of the
+        // stages below, so they are kept, unless they use more than half of max_bytes
+        let class_bytes = {
+            fn hm<K, V, H>(m: &HashMap<K, V, H>) -> usize {
+                m.capacity() * (std::mem::size_of::<(K, V)>() + 1)
+            }
+            hm(&self.classes) + hm(&self.numbers) + hm(&self.cochains)
+                + std::mem::size_of::<Term>() * self.cochains.values().map(|v| v.len()).sum::<usize>()
+        };
+        if class_bytes > max_bytes / 2 {
+            self.classes = Default::default();
+            self.numbers = Default::default();
+            self.class_numbers = Default::default();
+            self.class_faces = Vec::new();
+            self.cochains = Default::default();
+        }
+        let old_classes = std::mem::take(&mut self.classes);
+        let old_numbers = std::mem::take(&mut self.numbers);
+        let old_cochains = std::mem::take(&mut self.cochains);
+        self.coproducts = HashMap::new();
+        self.zm_h = HashMap::new();
+        self.export = Gens::new();
+        // the morphisms kept, the best first
+        let ratio = |c: &Cache| c.total_hits as f64 / c.len().max(1) as f64;
+        let mut order: Vec<usize> = (0..self.caches.len())
+            .filter(|&m| self.caches[m].len() > 0 && ratio(&self.caches[m]) >= min_ratio)
+            .collect();
+        order.sort_by(|&a, &b| ratio(&self.caches[b]).total_cmp(&ratio(&self.caches[a])));
+        // The generators kept are marked first: those of the graph, of the
+        // computation in progress, of the class tables and of the results kept;
+        // then they are copied in their order into a new store, and the old one
+        // gives back its memory as the copy goes, see `Gens::copy_live`.
+        let old = std::mem::replace(&mut self.gens, Gens::new());
+        let old_results = std::mem::replace(&mut self.results, Results::new());
+        let old_caches = std::mem::take(&mut self.caches);
+        assert!(old.len() >= 2 && old.words(0).0 == LOOP && old.words(0).1.is_empty()
+                && old.words(1).0 == ALLP && old.words(1).1.is_empty(), "the first generators of a store");
+        let mut live = Live::new(old.len());
+        live.mark(&old, 0);
+        live.mark(&old, 1);
+        for node in self.gr.nodes.iter() {
+            match node.op {
+                Op::Tower(TOp::Class(_, ref values)) => {
+                    for &x in values.keys() {
+                        live.mark(&old, x);
+                    }
+                }
+                Op::Contraction(_, x) | Op::LsLeftG(x) | Op::LsRightG(x) => live.mark(&old, x),
+                _ => {}
+            }
+        }
+        for space in self.gr.spaces.iter() {
+            if let Space::Leaf { faces, bndr } = space {
+                for f in faces.iter().flatten().flatten() {
+                    live.mark(&old, f.1);
+                }
+                for b in bndr.iter().flatten() {
+                    for t in b.iter() {
+                        live.mark(&old, t.g);
+                    }
+                }
+            }
+        }
+        let mut steps = vec![("the graph", live.gens, live.bytes())];
+        // the combinations of a computation in progress, see `cmb_bounded`
+        for root in self.roots.iter() {
+            for t in root.iter() {
+                live.mark(&old, t.g);
+            }
+        }
+        steps.push(("the combinations in progress", live.gens, live.bytes()));
+        // the tables of the classes, see above; the generator is the low half of the keys
+        const LOW: u64 = 0xffff_ffff;
+        let before_classes = (self.class_limit < usize::MAX).then(|| live.clone());
+        for &k in old_classes.keys().chain(old_numbers.keys()) {
+            live.mark(&old, (k & LOW) as Gen);
+        }
+        for v in old_cochains.values() {
+            for t in v.iter() {
+                live.mark(&old, t.g);
+            }
+        }
+        // Inside a computation, they are left out if what is kept with them would
+        // exceed `class_limit`, the bound: in the stage of pi_9(S^3), the generators
+        // they alone kept grew by 4.7 GB in 28 min, and each compaction kept more.
+        // Not before: to compute them again is long (twice the time of column 91 of
+        // pi_8(S^3) for one time at a bound of 3 GB).
+        let roots_bytes = self.roots_bytes();
+        let (old_classes, old_numbers, old_cochains) = match before_classes {
+            Some(before) if live.bytes() + roots_bytes > self.class_limit => {
+                live = before;
+                self.class_numbers = Default::default();
+                self.class_faces = Vec::new();
+                self.class_drops += 1;
+                (Default::default(), Default::default(), Default::default())
+            }
+            _ => (old_classes, old_numbers, old_cochains),
+        };
+        steps.push(("the class tables", live.gens, live.bytes()));
+        // the results kept, the best first, as long as max_bytes allows
+        let mut keep: Vec<(usize, usize)> = Vec::new();
+        let mut results_bytes = 0;
+        'nodes: for m in order {
+            let mut n = 0;
+            for (x, found) in old_caches[m].entries(&old_results) {
+                if n % 1024 == 0 && live.bytes() + results_bytes > max_bytes {
+                    keep.push((m, n));
+                    break 'nodes;
+                }
+                live.mark(&old, x);
+                // a slot of the cache, which is at most 2/3 full
+                results_bytes += 2 * std::mem::size_of::<Term>() * 2;
+                match found {
+                    Found::One(t) => live.mark(&old, t.g),
+                    Found::Many(w) => {
+                        results_bytes += std::mem::size_of::<Term>() * w.len();
+                        for t in w {
+                            live.mark(&old, t.g);
+                        }
+                    }
+                }
+                n += 1;
+            }
+            keep.push((m, n));
+        }
+        steps.push(("the results", live.gens, live.bytes() + results_bytes));
+        // the copy, and the new numbers everywhere
+        live.finish();
+        self.gens.update_bases(&old);
+        self.null_loop = self.gens.intern(LOOP, &[]);
+        self.null_allp = self.gens.intern(ALLP, &[]);
+        self.gens.copy_live(old, &live);
+        let g = Arc::get_mut(&mut self.gr).expect("the graph is in use");
+        for node in g.nodes.iter_mut() {
+            let op = match node.op {
+                Op::Tower(TOp::Class(n, ref values)) => {
+                    let t: crate::towers::Table<Gen, i32> =
+                        values.iter().map(|(&x, &c)| (live.get(x), c)).collect();
+                    Some(Op::Tower(TOp::Class(n, Arc::new(t))))
+                }
+                Op::Contraction(sp, x) => Some(Op::Contraction(sp, live.get(x))),
+                Op::LsLeftG(x) => Some(Op::LsLeftG(live.get(x))),
+                Op::LsRightG(x) => Some(Op::LsRightG(live.get(x))),
+                _ => None,
+            };
+            if let Some(op) = op {
+                node.op = op;
+            }
+        }
+        for space in g.spaces.iter_mut() {
+            if let Space::Leaf { faces, bndr } = space {
+                for f in faces.iter_mut().flatten().flatten() {
+                    f.1 = live.get(f.1);
+                }
+                for b in bndr.iter_mut().flatten() {
+                    for t in b.iter_mut() {
+                        t.g = live.get(t.g);
+                    }
+                    normalize(b);
+                }
+            }
+        }
+        for root in self.roots.iter_mut() {
+            for t in root.iter_mut() {
+                t.g = live.get(t.g);
+            }
+        }
+        for (k, c) in old_classes {
+            self.classes.insert(k & !LOW | live.get((k & LOW) as Gen) as u64, c);
+        }
+        for (k, n) in old_numbers {
+            self.numbers.insert(k & !LOW | live.get((k & LOW) as Gen) as u64, n);
+        }
+        for (class, v) in old_cochains {
+            let mut w: Vec<Term> = v.iter().map(|t| Term { g: live.get(t.g), c: t.c }).collect();
+            normalize(&mut w);
+            self.cochains.insert(class, Arc::new(w));
+        }
+        // the kept results
+        let mut caches: Vec<Cache> = old_caches.iter().map(|c| {
+            let mut new = Cache::new();
+            new.off = c.off;
+            new
+        }).collect();
+        let mut v: Vec<Term> = Vec::new();
+        let mut kept = 0;
+        for (m, n) in keep {
+            let (c, new) = (&old_caches[m], &mut caches[m]);
+            for (x, found) in c.entries(&old_results).take(n) {
+                v.clear();
+                match found {
+                    Found::One(t) => v.push(Term { g: live.get(t.g), c: t.c }),
+                    Found::Many(w) => v.extend(w.iter().map(|t| Term { g: live.get(t.g), c: t.c })),
+                }
+                normalize(&mut v);
+                new.put(live.get(x), &v, &mut self.results);
+                kept += 1;
+            }
+            (new.hits, new.misses, new.total_hits) = (c.hits, c.misses, c.total_hits);
+        }
+        self.caches = caches;
+        self.compact_steps = steps;
+        drop((old_results, old_caches));
+        crate::store::trim_memory();
+        kept
+    }
+
+    /// results, generators, bytes of these, bytes of everything
+    pub fn statistics(&self) -> [u64; 4] {
+        let bytes = self.caches.iter().map(|c| c.bytes()).sum::<usize>()
+            + self.results.bytes() + self.gens.bytes();
         [
             self.caches.iter().map(|c| c.len() as u64).sum(),
             self.gens.len() as u64,
-            (self.caches.iter().map(|c| c.bytes()).sum::<usize>()
-                + self.results.bytes() + self.gens.bytes()) as u64,
+            bytes as u64,
+            (bytes + self.other_bytes()) as u64,
         ]
+    }
+
+    /// The memory of the tables other than the caches, the results and the
+    /// generators, about.
+    fn other_bytes(&self) -> usize {
+        fn hm<K, V, H>(m: &HashMap<K, V, H>) -> usize {
+            m.capacity() * (std::mem::size_of::<(K, V)>() + 1)
+        }
+        hm(&self.faces) + hm(&self.twists) + hm(&self.classes) + hm(&self.numbers)
+            + hm(&self.class_numbers) + 4 * self.class_numbers.keys().map(|k| k.len()).sum::<usize>()
+            + 4 * self.class_faces.iter().map(|k| k.len()).sum::<usize>()
+            + hm(&self.cochains)
+            + std::mem::size_of::<Term>() * self.cochains.values().map(|v| v.len()).sum::<usize>()
+            + hm(&self.coproducts)
+            + 12 * self.coproducts.values().map(|v| v.as_ref().map_or(0, |t| t.len())).sum::<usize>()
+            + hm(&self.zm_h) + 12 * self.zm_h.values().map(|v| v.len()).sum::<usize>()
+            + self.works.iter().map(|w| w.gens.bytes() + w.export.bytes()
+                + w.caches.iter().map(|c| c.bytes()).sum::<usize>() + w.results.bytes()
+                + w.other_bytes()).sum::<usize>()
+            + self.vecs.iter().map(|v| v.capacity() * 8).sum::<usize>()
+            + self.words.iter().map(|v| v.capacity() * 4).sum::<usize>()
     }
 
     /// results stored for each node
@@ -1350,22 +1684,584 @@ impl Core {
         if !self.gr.nodes[m].store {
             return self.compute(m, deg, g, c, out);
         }
-        match self.caches[m].get(g, &self.results) {
-            Some(Found::One(t)) => out.push(Term { g: t.g, c: mul_c(t.c, c) }),
-            Some(Found::Many(v)) => {
-                out.extend(v.iter().map(|t| Term { g: t.g, c: mul_c(t.c, c) }))
-            }
-            None => {
-                let mut v = self.take();
-                if self.gr.nodes[m].region && !self.is_work {
-                    self.region(m, deg, g, &mut v);
-                } else {
-                    self.compute(m, deg, g, 1, &mut v);
+        if !self.caches[m].off {
+            match self.caches[m].get(g, &self.results) {
+                Some(Found::One(t)) => {
+                    self.caches[m].hits += 1;
+                    self.caches[m].total_hits += 1;
+                    return out.push(Term { g: t.g, c: mul_c(t.c, c) });
                 }
-                normalize(&mut v);
-                self.caches[m].put(g, &v, &mut self.results);
-                out.extend(v.iter().map(|t| Term { g: t.g, c: mul_c(t.c, c) }));
-                self.give(v);
+                Some(Found::Many(v)) => {
+                    self.caches[m].hits += 1;
+                    self.caches[m].total_hits += 1;
+                    return out.extend(v.iter().map(|t| Term { g: t.g, c: mul_c(t.c, c) }));
+                }
+                None => {}
+            }
+        }
+        let mut v = self.take();
+        if self.gr.nodes[m].region && !self.is_work {
+            self.region(m, deg, g, &mut v);
+        } else {
+            self.compute(m, deg, g, 1, &mut v);
+        }
+        normalize(&mut v);
+        if !self.caches[m].off {
+            self.caches[m].put(g, &v, &mut self.results);
+            self.stored(m);
+        }
+        out.extend(v.iter().map(|t| Term { g: t.g, c: mul_c(t.c, c) }));
+        self.give(v);
+    }
+
+    /// See `kz_bound`.
+    pub fn set_bound(&mut self, limit: usize, min_ratio: f64, keep: usize, every: u64) {
+        self.bound = limit;
+        self.bound_ratio = min_ratio;
+        self.bound_keep = keep;
+        self.bound_every = every.max(1);
+        self.bound_floor = 0;
+        self.flush_terms = std::env::var("KENZO_NATIVE_FLUSH_TERMS").ok().and_then(|s| s.parse().ok())
+            .unwrap_or(limit / 256);
+        self.memo_limit = if limit > 0 { limit / 8 } else { usize::MAX };
+    }
+
+    /// Whether `cmb_bounded` is used for the computations asked for by Lisp.
+    pub fn bounded(&self) -> bool {
+        self.bound > 0 && self.gr.towers && !self.is_work
+    }
+
+    /// The image of `v` by `m`, multiplied by `c`, as `cmb`, in bounded memory.
+    /// A boundary of a Whitehead tower is a deep composition: the morphisms
+    /// built by the perturbation lemma apply the series of perturbations to
+    /// combinations of millions of generators, one generator at a time.  The
+    /// sums, the compositions and the series of the top of the graph are
+    /// evaluated here, with their combinations in `self.roots` (and the
+    /// generator whose result is being computed, which is the key of its cache),
+    /// so that the computation holds no generator anywhere else between two
+    /// generators given to `gen`: there the core is compacted when its memory
+    /// exceeds `self.bound`, and the generators get new numbers, those of
+    /// `self.roots` too.  The other morphisms are computed by `gen` as usual.
+    pub fn cmb_bounded(&mut self, m: Mr, deg: u32, v: Vec<Term>, c: i32) -> Vec<Term> {
+        let base = self.roots.len();
+        let vin = self.push_root(v, (m, deg, "input"));
+        let out = self.new_root((m, deg, "output"));
+        self.bcmb(m, deg, vin, c, out);
+        let r = std::mem::take(&mut self.roots[out]);
+        self.roots.truncate(base);
+        self.root_tags.truncate(base);
+        r
+    }
+
+    fn push_root(&mut self, v: Vec<Term>, tag: (Mr, u32, &'static str)) -> usize {
+        self.roots.push(v);
+        self.root_tags.push(tag);
+        self.roots.len() - 1
+    }
+
+    fn new_root(&mut self, tag: (Mr, u32, &'static str)) -> usize {
+        let v = self.take();
+        self.push_root(v, tag)
+    }
+
+    fn pop_root(&mut self, k: usize) {
+        assert_eq!(k + 1, self.roots.len(), "the combinations of cmb_bounded");
+        let v = self.roots.pop().unwrap();
+        self.root_tags.pop();
+        self.give(v);
+    }
+
+    /// roots[dst] += c roots[src]
+    fn add_root(&mut self, dst: usize, src: usize, c: i32) {
+        assert_ne!(dst, src);
+        let (a, b) = if dst < src {
+            let (x, y) = self.roots.split_at_mut(src);
+            (&mut x[dst], &y[0])
+        } else {
+            let (x, y) = self.roots.split_at_mut(dst);
+            (&mut y[0], &x[src])
+        };
+        a.extend(b.iter().map(|t| Term { g: t.g, c: mul_c(t.c, c) }));
+    }
+
+    /// The morphisms which `cmb_bounded` evaluates itself on the generators:
+    /// those which apply other morphisms, but for the tower operations other
+    /// than the blocks.  Each stage of a tower is a tensor product, and its
+    /// differential is the sum of the tensor product of the differentials and
+    /// of a perturbation: the long computations are deep inside.
+    fn composite(&self, m: Mr) -> bool {
+        !self.gr.nodes[m].region
+            && matches!(self.gr.nodes[m].op, Op::Cmps(..) | Op::Sum(_) | Op::Sigma(..)
+                | Op::Geometric(_) | Op::SigmaLeft(..) | Op::TnsrDffr(..) | Op::Tnsr(..)
+                | Op::Tower(TOp::Blocks(..)))
+    }
+
+    /// roots[out] += c m(roots[vin]), see `cmb_serial`.
+    fn bcmb(&mut self, m: Mr, deg: u32, vin: usize, c: i32, out: usize) {
+        if self.gr.nodes[m].store || !self.composed(m) || self.gr.nodes[m].region {
+            return self.bterms(m, deg, vin, c, out);
+        }
+        match self.gr.nodes[m].op {
+            Op::Sum(ref l) => {
+                for (s, f) in l.clone() {
+                    self.bcmb(f, deg, vin, mul_c(s, c), out);
+                }
+            }
+            Op::Cmps(f, h) => {
+                let w = self.new_root((h, deg, "inner image of a composition"));
+                let d = self.target_degree(h, deg);
+                self.flushable.push((w, f, d, c, out));
+                self.bcmb(h, deg, vin, 1, w);
+                self.flushable.pop();
+                normalize(&mut self.roots[w]);
+                if !self.roots[w].is_empty() {
+                    self.bcmb(f, d, w, c, out);
+                }
+                self.pop_root(w);
+            }
+            Op::Sigma(h, p) => {
+                let v = self.new_root((m, deg, "series"));
+                self.add_root(v, vin, c);
+                self.bsigma(h, p, deg, v, out);
+                self.pop_root(v);
+            }
+            Op::Geometric(f) => {
+                let v = self.new_root((m, deg, "series"));
+                self.add_root(v, vin, c);
+                self.bgeometric(f, deg, v, out);
+                self.pop_root(v);
+            }
+            Op::SigmaLeft(h, p, start) => {
+                let w = self.new_root((m, deg, "series"));
+                self.bcmb(start, deg, vin, c, w);
+                self.bsigma_left(h, p, deg, w, out);
+                self.pop_root(w);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// roots[out] += c m(roots[vin]), one generator at a time.  What
+    /// `prepare_towers` computes in advance is done for a few thousand
+    /// generators at a time, just before them: on a whole combination of
+    /// millions of generators it would run long, and make many generators,
+    /// without a compaction.
+    fn bterms(&mut self, m: Mr, deg: u32, vin: usize, c: i32, out: usize) {
+        let chunk = self.bound_chunk;
+        let prepare = self.threads > 1 && self.roots[vin].len() > 1;
+        let mut prepared = 0;
+        let (mut i, mut limit) = (0, 1 << 20);
+        while i < self.roots[vin].len() {
+            if prepare && i == prepared {
+                prepared = (i + chunk).min(self.roots[vin].len());
+                let v = self.roots[vin][i..prepared].to_vec();
+                self.prepare_towers(m, deg, &v);
+            }
+            let t = self.roots[vin][i];
+            self.bgen(m, deg, t.g, mul_c(t.c, c), out);
+            i += 1;
+            if self.roots[out].len() > limit {
+                normalize(&mut self.roots[out]);
+                limit = (2 * self.roots[out].len()).max(1 << 20);
+            }
+            self.safe_point();
+            self.flush_check();
+        }
+    }
+
+    /// Between two generators of `bterms`.  The inner image of a composition
+    /// f o h being computed, which a whole combination of millions of terms may
+    /// make huge (in the stage of pi_9(S^3), the image of 60M terms by a tensor
+    /// product in the perturbation of a series: more than 16 GB), is given to
+    /// f at once if it has more than `flush_terms` terms, even when normalized
+    /// to half of them, and cleared: the image of the composition is the same,
+    /// as f is linear.  The deepest first, for its image goes to the one above.
+    /// While one is given to f, it and those below it are left out, so that
+    /// only an inner image being made, and not read, is given.
+    fn flush_check(&mut self) {
+        if self.flush_terms == 0 {
+            return;
+        }
+        let mut k = self.flushable.len();
+        while k > 0 {
+            k -= 1;
+            let (w, f, d, c, out) = self.flushable[k];
+            if self.roots[w].len() <= self.flush_terms {
+                continue;
+            }
+            normalize(&mut self.roots[w]);
+            if self.roots[w].len() <= self.flush_terms / 2 {
+                continue;
+            }
+            let start = std::time::Instant::now();
+            let n = self.roots[w].len();
+            let hidden = self.flushable.split_off(k);
+            self.bcmb(f, d, w, c, out);
+            self.roots[w].clear();
+            assert_eq!(self.flushable.len(), k, "the inner images of cmb_bounded");
+            self.flushable.extend(hidden);
+            self.flushes += 1;
+            if self.bound_verbose > 1 || (self.bound_verbose > 0 && self.bound >= 1 << 30) {
+                let (m, dg, _) = self.root_tags[w];
+                eprintln!(";; The native core gave {} terms of an inner image (of morphism {} in degree {}) \
+                           to morphism {} at once, in {:.0} s: {} so far.",
+                          n, m, dg, f, start.elapsed().as_secs_f64(), self.flushes);
+            }
+        }
+    }
+
+    /// roots[out] += c m(g), see `gen`.
+    fn bgen(&mut self, m: Mr, deg: u32, g: Gen, c: i32, out: usize) {
+        if !self.composite(m) {
+            let mut o = std::mem::take(&mut self.roots[out]);
+            self.gen(m, deg, g, c, &mut o);
+            self.roots[out] = o;
+            return;
+        }
+        if self.gr.nodes[m].store && !self.caches[m].off {
+            match self.caches[m].get(g, &self.results) {
+                Some(Found::One(t)) => {
+                    self.caches[m].hits += 1;
+                    self.caches[m].total_hits += 1;
+                    return self.roots[out].push(Term { g: t.g, c: mul_c(t.c, c) });
+                }
+                Some(Found::Many(v)) => {
+                    self.caches[m].hits += 1;
+                    self.caches[m].total_hits += 1;
+                    return self.roots[out].extend(v.iter().map(|t| Term { g: t.g, c: mul_c(t.c, c) }));
+                }
+                None => {}
+            }
+        }
+        // g in a combination, for it may get a new number
+        let key = self.new_root((m, deg, "generator"));
+        self.roots[key].push(Term { g, c: 1 });
+        let r = self.new_root((m, deg, "image of the generator"));
+        self.bcompute(m, deg, key, r);
+        normalize(&mut self.roots[r]);
+        if self.gr.nodes[m].store && !self.caches[m].off {
+            let g = self.roots[key][0].g;
+            let v = std::mem::take(&mut self.roots[r]);
+            self.caches[m].put(g, &v, &mut self.results);
+            self.stored(m);
+            self.roots[r] = v;
+        }
+        self.add_root(out, r, c);
+        self.pop_root(r);
+        self.pop_root(key);
+    }
+
+    /// roots[r] += m(roots[key][0].g), for a composite m, see `compute`.
+    fn bcompute(&mut self, m: Mr, deg: u32, key: usize, r: usize) {
+        match self.gr.nodes[m].op {
+            Op::Sum(ref l) => {
+                for (s, f) in l.clone() {
+                    let g = self.roots[key][0].g;
+                    self.bgen(f, deg, g, s, r);
+                }
+            }
+            Op::Cmps(f, h) => {
+                let v = self.new_root((h, deg, "inner image of a composition"));
+                let g = self.roots[key][0].g;
+                let d = self.target_degree(h, deg);
+                self.flushable.push((v, f, d, 1, r));
+                self.bgen(h, deg, g, 1, v);
+                self.flushable.pop();
+                normalize(&mut self.roots[v]);
+                if !self.roots[v].is_empty() {
+                    self.bcmb(f, d, v, 1, r);
+                }
+                self.pop_root(v);
+            }
+            Op::Sigma(h, p) => {
+                let v = self.new_root((m, deg, "series"));
+                let g = self.roots[key][0].g;
+                self.roots[v].push(Term { g, c: 1 });
+                self.bsigma(h, p, deg, v, r);
+                self.pop_root(v);
+            }
+            Op::Geometric(f) => {
+                let v = self.new_root((m, deg, "series"));
+                let g = self.roots[key][0].g;
+                self.roots[v].push(Term { g, c: 1 });
+                self.bgeometric(f, deg, v, r);
+                self.pop_root(v);
+            }
+            Op::SigmaLeft(h, p, start) => {
+                let v = self.new_root((m, deg, "series"));
+                let g = self.roots[key][0].g;
+                self.bgen(start, deg, g, 1, v);
+                self.bsigma_left(h, p, deg, v, r);
+                self.pop_root(v);
+            }
+            Op::TnsrDffr(d1, d2) => {
+                let w = self.gens.get(TNPR, self.roots[key][0].g);
+                let (p, a, q) = (w[0], w[1], w[2]);
+                if p > 0 {
+                    let v = self.new_root((d1, p, "first factor"));
+                    self.bgen(d1, p, a, 1, v);
+                    normalize(&mut self.roots[v]);
+                    let b = self.gens.get(TNPR, self.roots[key][0].g)[3];
+                    for i in 0..self.roots[v].len() {
+                        let t = self.roots[v][i];
+                        let g = self.gens.intern(TNPR, &[p - 1, t.g, q, b]);
+                        self.roots[r].push(Term { g, c: t.c });
+                    }
+                    self.pop_root(v);
+                }
+                if q > 0 {
+                    let b = self.gens.get(TNPR, self.roots[key][0].g)[3];
+                    let v = self.new_root((d2, q, "second factor"));
+                    self.bgen(d2, q, b, sign(p), v);
+                    normalize(&mut self.roots[v]);
+                    let a = self.gens.get(TNPR, self.roots[key][0].g)[1];
+                    for i in 0..self.roots[v].len() {
+                        let t = self.roots[v][i];
+                        let g = self.gens.intern(TNPR, &[p, a, q - 1, t.g]);
+                        self.roots[r].push(Term { g, c: t.c });
+                    }
+                    self.pop_root(v);
+                }
+            }
+            Op::Tnsr(f1, f2, odd) => {
+                let w = self.gens.get(TNPR, self.roots[key][0].g);
+                let (p, a, q) = (w[0], w[1], w[2]);
+                let v1 = self.new_root((f1, p, "first factor"));
+                self.bgen(f1, p, a, 1, v1);
+                normalize(&mut self.roots[v1]);
+                if !self.roots[v1].is_empty() {
+                    let b = self.gens.get(TNPR, self.roots[key][0].g)[3];
+                    let v2 = self.new_root((f2, q, "second factor"));
+                    self.bgen(f2, q, b, if odd { sign(p) } else { 1 }, v2);
+                    normalize(&mut self.roots[v2]);
+                    let (e1, e2) = (self.target_degree(f1, p), self.target_degree(f2, q));
+                    for i in 0..self.roots[v1].len() {
+                        let t1 = self.roots[v1][i];
+                        for j in 0..self.roots[v2].len() {
+                            let t2 = self.roots[v2][j];
+                            let g = self.gens.intern(TNPR, &[e1, t1.g, e2, t2.g]);
+                            self.roots[r].push(Term { g, c: mul_c(t1.c, t2.c) });
+                        }
+                    }
+                    self.pop_root(v2);
+                }
+                self.pop_root(v1);
+            }
+            Op::Tower(TOp::Blocks(ref l, _)) => {
+                let l = l.clone();
+                let part = if l[0].0 == 0 { 0 } else { self.gens.get(TAGGED, self.roots[key][0].g)[0] };
+                for &(from, to, s, f) in l.iter().filter(|b| b.0 == part) {
+                    debug_assert!(from == part);
+                    let g = self.roots[key][0].g;
+                    let (x, d) = if part == 0 {
+                        (g, deg)
+                    } else {
+                        let w = self.gens.get(TAGGED, g);
+                        (w[1], if w[0] == 2 { deg + 1 } else { deg })
+                    };
+                    let v = self.new_root((f, d, "block"));
+                    self.bgen(f, d, x, s, v);
+                    normalize(&mut self.roots[v]);
+                    for i in 0..self.roots[v].len() {
+                        let t = self.roots[v][i];
+                        let g = if to == 0 { t.g } else { self.gens.intern(TAGGED, &[to, t.g]) };
+                        self.roots[r].push(Term { g, c: t.c });
+                    }
+                    self.pop_root(v);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// roots[out] += the sum of the (- h p)^i applied to roots[v], which is used up, see `sigma`.
+    fn bsigma(&mut self, h: Mr, p: Mr, deg: u32, v: usize, out: usize) {
+        normalize(&mut self.roots[v]);
+        while !self.roots[v].is_empty() {
+            self.add_root(out, v, 1);
+            let w = self.new_root((p, deg, "perturbation of the series"));
+            self.bcmb(p, deg, v, -1, w);
+            normalize(&mut self.roots[w]);
+            self.roots[v].clear();
+            if !self.roots[w].is_empty() {
+                self.bcmb(h, deg - 1, w, 1, v);
+                normalize(&mut self.roots[v]);
+            }
+            self.pop_root(w);
+        }
+    }
+
+    /// roots[out] += the sum of the (- f)^i applied to roots[v], which is used up, see `geometric`.
+    fn bgeometric(&mut self, f: Mr, deg: u32, v: usize, out: usize) {
+        normalize(&mut self.roots[v]);
+        while !self.roots[v].is_empty() {
+            self.add_root(out, v, 1);
+            let w = self.new_root((f, deg, "next term of the series"));
+            self.bcmb(f, deg, v, -1, w);
+            normalize(&mut self.roots[w]);
+            self.roots.swap(v, w);
+            self.pop_root(w);
+        }
+    }
+
+    /// roots[out] += the sum of the (- p h)^i applied to roots[w], of degree deg - 1,
+    /// which is used up, see `sigma_left`.
+    fn bsigma_left(&mut self, h: Mr, p: Mr, deg: u32, w: usize, out: usize) {
+        normalize(&mut self.roots[w]);
+        while !self.roots[w].is_empty() {
+            self.add_root(out, w, 1);
+            let v = self.new_root((h, deg - 1, "homotopy of the series"));
+            self.bcmb(h, deg - 1, w, -1, v);
+            normalize(&mut self.roots[v]);
+            self.roots[w].clear();
+            if !self.roots[v].is_empty() {
+                self.bcmb(p, deg, v, 1, w);
+                normalize(&mut self.roots[w]);
+            }
+            self.pop_root(v);
+        }
+    }
+
+    /// Between two generators of `cmb_bounded`: the core is compacted if its
+    /// memory exceeds the bound.  The tables other than the caches, the results
+    /// and the generators are measured once in 64 checks.
+    fn safe_point(&mut self) {
+        self.ticks += 1;
+        if self.bound == 0 || self.ticks % self.bound_every != 0 {
+            return;
+        }
+        if self.ticks % (64 * self.bound_every) == 0 {
+            self.other_cache = self.other_bytes();
+        }
+        // the combinations in progress too: in the stage of pi_9(S^3) they held three copies of
+        // 60M terms, and more before a normalization, and were most of the memory not counted
+        let parts = [self.gens.bytes(), self.results.bytes(),
+                     self.caches.iter().map(|c| c.bytes()).sum::<usize>(), self.other_cache, self.roots_bytes()];
+        let bytes: usize = parts.iter().sum();
+        // The next growth of the index of the store, once near, against a hard limit only, 3/2 of
+        // the bound: a compaction does not make it smaller if the generators kept fill the index
+        // as much (in the stage of pi_9(S^3), 402M generators kept in an index of 2^30 slots, whose
+        // growth took 8 GB: counted with the rest, it made the compactions follow each other).
+        // After a compaction it is 0, see `Gens::reserve_index`.
+        let reserve = self.gens.growth_reserve();
+        if self.bound_verbose > 0
+            && self.bound_report.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(600)) {
+            self.bound_report = Some(std::time::Instant::now());
+            const GB: f64 = (1u64 << 30) as f64;
+            eprintln!(";; The native core uses {:.1} GB inside a boundary (generators {:.1}, results {:.1}, \
+                       caches {:.1}, tables {:.1}, combinations in progress {:.1} GB: {} terms), \
+                       {:.1} GB more for the growth of the index; rss {:.1} GB; \
+                       {} inner images given at once, class tables left out {} times.",
+                      bytes as f64 / GB, parts[0] as f64 / GB, parts[1] as f64 / GB, parts[2] as f64 / GB,
+                      parts[3] as f64 / GB, parts[4] as f64 / GB,
+                      self.roots.iter().map(|r| r.len()).sum::<usize>(), reserve as f64 / GB,
+                      crate::store::rss() as f64 / GB,
+                      self.flushes, self.class_drops);
+            self.report_largest();
+        }
+        if bytes <= self.bound.max(self.bound_floor) && (reserve == 0 || bytes + reserve <= self.bound + self.bound / 2) {
+            return;
+        }
+        let start = std::time::Instant::now();
+        self.class_limit = self.bound;
+        let kept = self.compact(self.bound_ratio, self.bound_keep);
+        self.class_limit = usize::MAX;
+        self.other_cache = self.other_bytes();
+        self.inner_compactions += 1;
+        // the next compaction half the bound above what was kept, but at 5/4 of the bound at
+        // most (a compaction needs a quarter more for a while), unless that is too close
+        // with the tables: without them, the floor could be under the memory right after the
+        // compaction, and the next check compacted again (in the stage of pi_9(S^3), with 2.3 GB of
+        // class tables, compactions of 270 s followed each other every 256 generators)
+        let after = self.statistics()[3] as usize + self.roots_bytes() + self.other_cache;
+        self.bound_floor = (after + self.bound / 2).min((after + self.bound / 8).max(self.bound + self.bound / 4));
+        if self.bound >= 1 << 30 {
+            let live: usize = self.roots.iter().map(|r| r.len()).sum();
+            eprintln!(";; The native core used {:.1} GB inside a boundary: compacted to {:.1} GB, \
+                       {} results kept, {} terms in progress, {} class values kept, in {:.0} s.",
+                      bytes as f64 / (1u64 << 30) as f64, after as f64 / (1u64 << 30) as f64,
+                      kept, live, self.classes.len(), start.elapsed().as_secs_f64());
+        }
+        if self.bound_verbose > 0 {
+            self.report_roots();
+        }
+    }
+
+    /// The memory of the combinations in progress of `cmb_bounded`.
+    fn roots_bytes(&self) -> usize {
+        self.roots.iter().map(|r| r.capacity()).sum::<usize>() * std::mem::size_of::<Term>()
+    }
+
+    /// The report of KENZO_NATIVE_BOUND_VERBOSE after a compaction: what each
+    /// step kept, and the largest combinations in progress.
+    fn report_roots(&self) {
+        self.report_steps();
+        self.report_largest();
+    }
+
+    fn report_steps(&self) {
+        const GB: f64 = (1u64 << 30) as f64;
+        let mut prev = (0, 0);
+        let steps: Vec<String> = self.compact_steps.iter().map(|&(s, n, b)| {
+            let r = format!("{} +{:.2} GB, +{} generators", s, (b - prev.1.min(b)) as f64 / GB, n - prev.0.min(n));
+            prev = (n, b);
+            r
+        }).collect();
+        eprintln!(";;   kept: {}; cochains {} terms.", steps.join("; "),
+                  self.cochains.values().map(|v| v.len()).sum::<usize>());
+    }
+
+    /// The largest combinations in progress, with what they are for.
+    fn report_largest(&self) {
+        let name = |m: Mr| -> &'static str {
+            match self.gr.nodes[m].op {
+                Op::Sum(_) => "sum", Op::Cmps(..) => "composition", Op::Sigma(..) => "sigma",
+                Op::Geometric(_) => "geometric", Op::SigmaLeft(..) => "sigma-left",
+                Op::TnsrDffr(..) => "tensor differential", Op::Tnsr(..) => "tensor product",
+                Op::Tower(TOp::Blocks(..)) => "blocks", Op::Tower(_) => "tower", Op::Zero => "zero",
+                Op::Idnt => "identity", _ => "other",
+            }
+        };
+        let line = |i: usize| {
+            let (m, d, what) = self.root_tags[i];
+            format!("#{} {} terms, {} of {} {} in degree {}", i, self.roots[i].len(), what, name(m), m, d)
+        };
+        let mut order: Vec<usize> = (0..self.roots.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(self.roots[i].len()));
+        eprintln!(";;   {} combinations; the largest: {}.", self.roots.len(),
+                  order.iter().take(6).map(|&i| line(i)).collect::<Vec<_>>().join("; "));
+        if self.bound_verbose > 1 {
+            for i in 0..self.roots.len() {
+                eprintln!(";;     {}", line(i));
+            }
+        }
+    }
+
+    /// After a result of `m` is stored by `gen`.  In the main core of the
+    /// towers, the storing stops for a morphism whose results are seldom asked
+    /// for again, as those of a term of a sum whose results are stored: in the
+    /// stage of pi_9(S^3), they were most of the memory.  The decision is made
+    /// on windows of 2^16, 2^17... stored results; the regions, which are
+    /// expensive and prepared by several threads, are not concerned.
+    fn stored(&mut self, m: Mr) {
+        if self.is_work || !self.adaptive || !self.gr.towers || self.gr.nodes[m].region {
+            return;
+        }
+        let (first, ratio) = (self.window, self.ratio);
+        let c = &mut self.caches[m];
+        c.misses += 1;
+        if c.misses >= first && c.misses.is_power_of_two() {
+            // the stored results of this window: all of them for the first one,
+            // the last half of them afterwards
+            let window = if c.misses == first { c.misses } else { c.misses / 2 };
+            if ratio * c.hits < window {
+                if self.store_log {
+                    eprintln!("@store stop node {m} {:?}: {} asked again of {window} stored, {} in all",
+                              self.gr.nodes[m].op, c.hits, c.misses);
+                }
+                c.stop();
+            } else {
+                c.hits = 0;
             }
         }
     }

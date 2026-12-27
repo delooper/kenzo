@@ -64,6 +64,7 @@
                            :f f :g g :h h
                            :orgn orgn)))
                (declare (type reduction rdct))
+               (development-check-hook rdct)
                (push rdct *rdct-list*)
                rdct)))))))
 
@@ -114,6 +115,7 @@
                            :lrdct lrdct :rrdct rrdct
                            :orgn orgn)))
                (declare (type equivalence hmeq))
+               (development-check-hook hmeq)
                (push hmeq *hmeq-list*)
                hmeq))))))
 #|

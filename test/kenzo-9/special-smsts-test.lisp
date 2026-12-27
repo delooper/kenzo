@@ -72,6 +72,14 @@ TR is NIL. Why?
         (cat-9:add d d)))
 
 
+(test base-points
+      ;; A simplicial set with a single vertex has it as base point: loop
+      ;; spaces build their generators from it.
+      (cat-9:cat-init)
+      (is (eq '* (cat-9::bsgn (cat-9:moore 2 3))))
+      (is (eq '* (cat-9::bsgn (cat-9:sphere-wedge 2 3)))))
+
+
 (test sphere-wedge
       (cat-9:cat-init)
       (let ((w (cat-9:sphere-wedge 3 2 3)))

@@ -80,6 +80,7 @@
                `(diagonal ,rslt))
          (change-class rslt 'simplicial-set)
          (setf (slot-value rslt 'face) face)
+         (development-check-hook rslt)
          (push rslt *smst-list*)
          rslt)))
 

@@ -2145,6 +2145,7 @@
       (type simplicial-set smst)
       (fixnum m n)
       (type morphism chml-clss))
+   (development-check-hook chml-clss :class smst m)
    (the fibration
       (build-smmr
          :sorc smst :trgt (k-zm m (1- n)) :degr -1

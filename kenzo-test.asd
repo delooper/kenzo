@@ -136,4 +136,6 @@
                                    (:file "various-test")
                                    (:file "whitehead-test")
                                    (:file "k-g-n-test")
+                                   (:file "p-local-test")
+                                   (:file "checks-test")
                                    ))))))

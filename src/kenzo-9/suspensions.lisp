@@ -198,6 +198,7 @@
 	    (suspension-face (face smst)))
       (setf (slot-value (slot-value irslt 'cprd) 'orgn)
 	    `(diagonal ,irslt))
+      (development-check-hook irslt)
       irslt)))
 
 #|

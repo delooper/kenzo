@@ -648,4 +648,27 @@
            #:CHML-CLSS-ORDERS
            #:CHML-CLSS-SUMMANDS
 
+           ;; p-local.lisp
+
+           #:KILL-P-SUMMANDS
+           #:P-PART
+           #:P-PRIMARY-HOMOTOPY
+
+           ;; checks.lisp
+           #:*DEVELOPMENT-CHECKS*
+           #:*CHECK-DEGREE*
+           #:*CHECK-SAMPLE*
+           #:*CHECK-BASIS-LIMIT*
+           #:*CHECKS-DONE*
+           #:*CHECK-FAILURES*
+           #:*CHECKS-SKIPPED*
+           #:DEVELOPMENT-CHECK
+           #:DEVELOPMENT-CHECK-FAILURE
+           #:FAILURE-CHECK
+           #:FAILURE-OBJECT
+           #:FAILURE-DEGREE
+           #:FAILURE-GNRT
+           #:FAILURE-DETAIL
+           #:WITH-DEVELOPMENT-CHECKS
+
            ))

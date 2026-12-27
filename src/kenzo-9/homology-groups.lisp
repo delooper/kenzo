@@ -560,10 +560,45 @@
                 (:less (setf hi mid))
                 (:greater (setf lo (1+ mid))))))))))
 
+(DEFVAR *BNDR-MEMO* nil)
+;; The columns of the last boundary matrices computed by MAP-BNDR: a list of
+;; (chcm n sorc trgt columns), the last one used at first.  COLUMNS: a vector,
+;; from 1, of lists of (row . coefficient), or :UNKNOWN.  CHML-CLSS needs again
+;; the matrices which HOMOLOGY has just computed, and the native core may have
+;; been released meanwhile, see *NATIVE-MEMORY*.
+
+(DEFVAR *BNDR-MEMO-LENGTH* 4)
+(DECLAIM (type fixnum *bndr-memo-length*))
+
+(DEFUN BNDR-MEMO (chcm n sorc trgt)
+  ;; the vector of the columns kept for this matrix, a new one if there is none
+  (declare (type chain-complex chcm) (type fixnum n) (list sorc trgt))
+  (flet ((same (list1 list2)
+           (or (eq list1 list2)
+               (and (= (length list1) (length list2))
+                    (let ((cmpr (cmpr chcm)))
+                      (every #'(lambda (gnrt1 gnrt2)
+                                 (eq :equal (funcall cmpr gnrt1 gnrt2)))
+                        list1 list2))))))
+    (let ((entry (find-if #'(lambda (entry)
+                              (and (eq chcm (first entry)) (= n (second entry))))
+                   *bndr-memo*)))
+      (unless (and entry (same sorc (third entry)) (same trgt (fourth entry)))
+        (setf entry (list chcm n sorc trgt
+                          (make-array (1+ (length sorc)) :initial-element :unknown))))
+      (setf *bndr-memo*
+        (cons entry (remove-if #'(lambda (other)
+                                   (and (eq chcm (first other)) (= n (second other))))
+                               *bndr-memo*)))
+      (when (> (length *bndr-memo*) *bndr-memo-length*)
+        (setf *bndr-memo* (subseq *bndr-memo* 0 *bndr-memo-length*)))
+      (fifth entry))))
+
 (DEFUN MAP-BNDR (function chcm n &optional skip)
   ;; calls (FUNCTION i j c) for every term c of the boundary matrix in dimension
   ;; n, row i, column j, the columns in increasing order.  SKIP is NIL or a bit
-  ;; vector: the columns with 1 are not computed.
+  ;; vector: the columns with 1 are not computed.  The columns are kept for the
+  ;; next calls, see *BNDR-MEMO*.
   ;; -> the numbers of rows and columns
   (declare
    (type function function)
@@ -576,28 +611,35 @@
          (trgt (basis chcm (1- n)))
          (sorcl (length sorc))
          (find-row (row-finder trgt (cmpr chcm)))
+         (memo (bndr-memo chcm n sorc trgt))
          (j 0))
     (declare
      (list sorc trgt)
      (type fixnum sorcl j)
-     (type function find-row))
+     (type function find-row)
+     (type simple-vector memo))
     (format t "~%Computing boundary-matrix in dimension ~D.
 Rank of the source-module : ~D.~2%"
       n sorcl)
     (dolist (gnrt sorc)
       (incf j)
       (unless (and skip (= 1 (sbit skip j)))
-        (when *homology-verbose*
-          (clock)
-          (format t "Computing the boundary of the generator ~D/~D (dimension ~D) :"
-            j sorcl n)
-          (print gnrt))
-        ;; in Lisp or by the native core, see native.lisp
-        (dolist (term (cmbn-list (mat-bndr chcm n gnrt)))
-          (declare (type term term))
-          (funcall function (funcall find-row (gnrt term)) j (cffc term)))
-        (when *homology-verbose*
-          (format t "~%End of computing.~2%"))))
+        (when (eq :unknown (svref memo j))
+          (when *homology-verbose*
+            (clock)
+            (format t "Computing the boundary of the generator ~D/~D (dimension ~D) :"
+              j sorcl n)
+            (print gnrt))
+          ;; in Lisp or by the native core, see native.lisp
+          (setf (svref memo j)
+            (mapcar #'(lambda (term)
+                        (declare (type term term))
+                        (cons (funcall find-row (gnrt term)) (cffc term)))
+              (cmbn-list (mat-bndr chcm n gnrt))))
+          (when *homology-verbose*
+            (format t "~%End of computing.~2%")))
+        (dolist (entry (svref memo j))
+          (funcall function (car entry) j (cdr entry)))))
     (values (length trgt) sorcl)))
 
 (DEFUN CHCM-MAT (chcm n)

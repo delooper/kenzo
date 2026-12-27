@@ -173,6 +173,7 @@
                      :intr intr-dffr :strt strt
                      :orgn `(dffr ,chcm)))
             (setf (slot-value chcm 'grmd) chcm)
+            (development-check-hook chcm)
             (push chcm *chcm-list*)
             chcm))))
 

@@ -150,3 +150,61 @@
           (is (equal '(("Z/2Z") ("Z/2Z"))
                      (both #'(lambda () (kill-summand (cat-9:moore 4 5) 5 0))
                            6 7))))))
+
+(test native-memory
+      ;; with a tiny memory budget, the native core starts again before every
+      ;; boundary, and the cores of the other complexes are released
+      (is (or (null (cat-9::native-memory-limit)) (plusp (cat-9::native-memory-limit))))
+      (when (cat-9::native-available-p)
+        (flet ((groups (memory)
+                 (cat-9:cat-init)
+                 (let ((cat-9::*native* t)
+                       (cat-9::*native-memory* memory)
+                       (cat-9::*native-memory-interval* 0))
+                   (prog1 (groups-of (kill-summand (cat-9:moore 4 5) 5 0) 6 7)
+                     (is (<= (loop for core being the hash-values of cat-9::*native-cores*
+                                   count (typep core 'cat-9::native-core))
+                             (if memory 1 2)))))))
+          (is (equal '(("Z/2Z") ("Z/2Z")) (groups nil)))
+          (is (equal '(("Z/2Z") ("Z/2Z")) (groups 1))))))
+
+(test native-compact
+      ;; a compacted core computes the same boundaries, whatever it keeps
+      (when (cat-9::native-available-p)
+        (cat-9:cat-init)
+        (let* ((cat-9::*native* t)
+               (cat-9::*native-memory* nil)
+               (x (cat-9:echcm (kill-summand (cat-9:moore 4 5) 5 0))))
+          (flet ((matrix (n)
+                   (setf cat-9::*bndr-memo* nil)
+                   (let ((list nil))
+                     (cat-9::map-bndr #'(lambda (i j c) (push (list i j c) list)) x n)
+                     (nreverse list))))
+            (let ((before (list (matrix 7) (matrix 8))))
+              (dolist (keep '((0 1) (2 1/3) (1/2 1/10) (1000000 0)))
+                (let ((cat-9::*native-compact* keep)
+                      (core (gethash x cat-9::*native-cores*)))
+                  (is (typep core 'cat-9::native-core))
+                  (is (integerp (cat-9::native-compact core)))
+                  (is (equal before (list (matrix 7) (matrix 8)))))))))))
+
+(test native-bound
+      ;; a core compacted inside the boundaries, here after every generator,
+      ;; computes the same boundaries
+      (when (cat-9::native-available-p)
+        (cat-9:cat-init)
+        (let* ((cat-9::*native* t)
+               (cat-9::*native-memory* nil)
+               (x (cat-9:echcm (kill-summand (cat-9:moore 4 5) 5 0))))
+          (flet ((matrix (n)
+                   (setf cat-9::*bndr-memo* nil)
+                   (let ((list nil))
+                     (cat-9::map-bndr #'(lambda (i j c) (push (list i j c) list)) x n)
+                     (nreverse list))))
+            (cat-9::native-release)
+            (let ((before (list (matrix 7) (matrix 8))))
+              (cat-9::native-release)
+              (let ((cat-9::*native-bound* 1)
+                    (cat-9::*native-bound-interval* 1))
+                (is (equal before (list (matrix 7) (matrix 8))))
+                (is (plusp (cat-9::native-compactions (gethash x cat-9::*native-cores*))))))))))

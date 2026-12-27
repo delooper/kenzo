@@ -292,6 +292,7 @@ impl Core {
             return r;
         }
         let r = self.new_face(sp, i, dmns, g);
+        crate::core::room(&mut self.faces, self.memo_limit);
         self.faces.insert(key, r);
         r
     }
@@ -394,6 +395,7 @@ impl Core {
                 self.cocycle_head(&groups, modulus, k, n, c)
             }
         };
+        crate::core::room(&mut self.twists, self.memo_limit);
         self.twists.insert(key, t);
         ndgnr(d, t)
     }
@@ -1165,6 +1167,7 @@ impl Core {
         }
         r.sort_unstable();
         let r = Arc::new(r);
+        crate::core::room(&mut self.zm_h, self.memo_limit);
         self.zm_h.insert((m, g), r.clone());
         r
     }

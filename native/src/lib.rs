@@ -218,6 +218,7 @@ pub extern "C" fn kz_new() -> *mut Handle {
 #[no_mangle]
 pub unsafe extern "C" fn kz_free(h: *mut Handle) {
     drop(Box::from_raw(h));
+    crate::store::trim_memory();
 }
 
 /// The number of threads; 0 = chosen from the number of processors.
@@ -409,8 +410,13 @@ pub unsafe extern "C" fn kz_eval(h: *mut Handle, m: i64, deg: i64, p: *const i64
         let r = worker.run(|| {
             let k = &mut h.core;
             let v = Reader(a, 0).cmb(k);
-            let mut w = Vec::new();
-            k.cmb(m as Mr, deg as u32, &v, 1, &mut w);
+            let mut w = if k.bounded() {
+                k.cmb_bounded(m as Mr, deg as u32, v, 1)
+            } else {
+                let mut w = Vec::new();
+                k.cmb(m as Mr, deg as u32, &v, 1, &mut w);
+                w
+            };
             normalize(&mut w);
             h.out.clear();
             h.out.push(w.len() as i64);
@@ -420,6 +426,43 @@ pub unsafe extern "C" fn kz_eval(h: *mut Handle, m: i64, deg: i64, p: *const i64
             }
             h.out.len() as i64
         });
+        h.worker = Some(worker);
+        r.unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
+
+/// Bounds the memory of the core inside a computation of `kz_eval`: when it
+/// exceeds `limit` bytes (0 = no bound), checked after every `every`
+/// generators of the top of the graph, the core is compacted as by
+/// `kz_compact`, `min_ratio` in hundredths, `keep` in bytes; see
+/// `Core::cmb_bounded`.  For the towers only.  -> 0.
+/// # Safety
+/// `h` comes from `kz_new`.
+#[no_mangle]
+pub unsafe extern "C" fn kz_bound(h: *mut Handle, limit: i64, min_ratio: i64, keep: i64, every: i64) -> i64 {
+    (*h).core.set_bound(limit.max(0) as usize, min_ratio.max(0) as f64 / 100.0, keep.max(0) as usize,
+                        every.max(1) as u64);
+    0
+}
+
+/// -> the number of compactions inside the computations, see `kz_bound`.
+/// # Safety
+/// `h` comes from `kz_new`.
+#[no_mangle]
+pub unsafe extern "C" fn kz_compactions(h: *mut Handle) -> i64 {
+    (*h).core.inner_compactions as i64
+}
+
+/// Keeps the results asked for again most often and forgets the rest, see
+/// `Core::compact`: min_ratio is given in hundredths, max_bytes in bytes.
+/// -> the number of kept results, or -1.
+/// # Safety
+/// `h` comes from `kz_new`.
+#[no_mangle]
+pub unsafe extern "C" fn kz_compact(h: *mut Handle, min_ratio: i64, max_bytes: i64) -> i64 {
+    guarded(h, move |h| {
+        let worker = h.worker.take().unwrap_or_else(Worker::new);
+        let r = worker.run(|| h.core.compact(min_ratio as f64 / 100.0, max_bytes.max(0) as usize) as i64);
         h.worker = Some(worker);
         r.unwrap_or_else(|e| std::panic::resume_unwind(e))
     })
